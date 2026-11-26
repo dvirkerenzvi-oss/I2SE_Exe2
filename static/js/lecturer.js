@@ -269,6 +269,12 @@ function renderPhotoResult(data) {
   $("res-explain").textContent = text;
   $("res-image").src = `data:${data.annotated_image_mime};base64,${data.annotated_image_base64}`;
   $("photo-result").hidden = false;
+  if (data.fallback_used) {
+    // Gemini unavailable: count produced by the local OpenCV detector (less accurate).
+    showBanner($("photo-banner"), "warning", data.note || "Local fallback detector was used.", "Approximate count (offline detector)");
+  } else {
+    hideBanner($("photo-banner"));
+  }
 }
 
 /* ---- Manual editing (REQ-10) */

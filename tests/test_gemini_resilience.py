@@ -22,7 +22,7 @@ from google.genai import errors as genai_errors
 
 import clients.gemini_client as gemini_module
 from clients.gemini_client import DEFAULT_MODEL, OVERLOAD_RETRY_DELAYS_SECONDS, GeminiClient
-from helpers import make_image_bytes, start_session
+from helpers import make_faces_image_bytes, start_session
 from main import create_app
 from models.exceptions import AIConfigurationError, AIRateLimitError, ExternalServiceError
 
@@ -249,8 +249,9 @@ def test_video_retries_reuse_single_upload(sleep, tmp_path):
     assert models_called(sdk) == [PRIMARY] * 3
 
 
-def test_verify_photo_endpoint_returns_clear_503_when_overloaded(clock, upload_dir, sleep):
-    """End to end: the lecturer gets a clean JSON 503 message, never a crash."""
+def test_verify_photo_endpoint_falls_back_to_opencv_when_overloaded(clock, upload_dir, sleep):
+    """End to end with the real GeminiClient: 4 overloaded attempts (1 s/2 s/4 s backoff), then the
+    service's local OpenCV fallback still answers HTTP 200 — the live demo never fails."""
     client, sdk = make_client()
     sdk.models.generate_content.side_effect = [overloaded()] * 4
     application = create_app(db_path=":memory:", gemini_client=client, github_client=MagicMock(),
@@ -260,10 +261,14 @@ def test_verify_photo_endpoint_returns_clear_503_when_overloaded(clock, upload_d
             session = start_session(http)
             response = http.post(
                 f"/api/attendance/{session['session_id']}/verify-photo",
-                files={"file": ("class.jpg", make_image_bytes(fmt="JPEG"), "image/jpeg")},
+                files={"file": ("class.jpg", make_faces_image_bytes(), "image/jpeg")},
             )
     finally:
         application.state.db.close()
-    assert response.status_code == 503
-    assert response.json() == {"detail": "The AI model is currently experiencing high demand. Please try again in a moment."}
     assert models_called(sdk) == [PRIMARY] * 4
+    assert sleep.call_args_list == BACKOFF_CALLS
+    assert response.status_code == 200
+    body = response.json()
+    assert body["fallback_used"] is True and body["detection_method"] == "opencv"
+    assert body["photo_count"] == 3
+    assert "high demand" in body["note"]

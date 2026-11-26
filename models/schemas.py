@@ -78,6 +78,9 @@ class PhotoVerificationResponse(BaseModel):
     discrepancy: int
     annotated_image_base64: str
     annotated_image_mime: str = "image/jpeg"
+    fallback_used: bool = False  # True when the local OpenCV detector replaced Gemini
+    detection_method: str = "gemini"  # "gemini" | "opencv"
+    note: Optional[str] = None
 
 
 # ==================================================================== Polls
