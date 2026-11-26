@@ -24,7 +24,7 @@ A responsive, KISS-oriented end-to-end web application for real-time and asynchr
 
 * **Backend & Frontend:** Single `Python FastAPI` server serving static `HTML5`, `CSS3`, and `Vanilla JavaScript` views (Lecturer Dashboard & Student Mobile View).
 * **Database & Client State:** Local `SQLite` database (`classroom_assistant.db`) paired with client-side `localStorage` for student credentials and offline feedback queuing.
-* **AI, Vision & Document Processing:** `Google Gemini API` (`gemini-3.8-flash`, with automatic `gemini-3.8-flash-lite` fallback on transient HTTP 503 "high demand" errors) for vision head-counting, video/URL summarization, and code review; `Pillow` for bounding-box image annotation; `openpyxl` for `.xlsx` export.
+* **AI, Vision & Document Processing:** `Google Gemini API` (`gemini-3.8-flash`, with automatic retries and exponential backoff on transient HTTP 503 "high demand" errors) for vision head-counting, video/URL summarization, and code review; `Pillow` for bounding-box image annotation; `openpyxl` for `.xlsx` export.
 * **Live Classroom Demo:** Local execution exposed over HTTPS via `Cloudflare Tunnel` (`cloudflared`).
 
 ---

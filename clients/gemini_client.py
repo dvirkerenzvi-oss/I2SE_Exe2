@@ -7,9 +7,10 @@ errors (HTTP 429) and other failures are translated into domain errors so the
 application never crashes on them (REQ-20).
 
 Resilience for the live classroom demo: transient "model overloaded" errors
-(HTTP 503 / "high demand") are retried once on the primary model after a short
-delay, then once on ``gemini-3.8-flash-lite`` before giving up.  Quota errors
-(HTTP 429) fail fast without retries.
+(HTTP 503 / "high demand") are retried up to 3 times on ``gemini-3.8-flash``
+with exponential backoff (1 s, 2 s, 4 s).  Only if ``GEMINI_FALLBACK_MODEL`` is
+explicitly configured is that model tried once as a final fallback.  Quota
+errors (HTTP 429) fail fast without retries.
 """
 
 from __future__ import annotations
@@ -34,8 +35,7 @@ T = TypeVar("T")
 logger = logging.getLogger("classroom_assistant.gemini")
 
 DEFAULT_MODEL = "gemini-3.8-flash"
-FALLBACK_MODEL = "gemini-3.8-flash-lite"
-OVERLOAD_RETRY_DELAY_SECONDS = 1.5
+OVERLOAD_RETRY_DELAYS_SECONDS: tuple[float, ...] = (1.0, 2.0, 4.0)  # exponential backoff, 3 retries
 OVERLOADED_MESSAGE = "The AI model is currently experiencing high demand. Please try again in a moment."
 CONTENT_UNAVAILABLE_SENTINEL = "CONTENT_UNAVAILABLE"
 YOUTUBE_URL_PATTERN = re.compile(r"^https?://(www\.|m\.)?(youtube\.com|youtu\.be)/", re.IGNORECASE)
@@ -86,12 +86,14 @@ class GeminiClient:
         model_name: str = DEFAULT_MODEL,
         file_processing_timeout: float = 300.0,
         fallback_model: Optional[str] = None,
-        retry_delay: float = OVERLOAD_RETRY_DELAY_SECONDS,
+        retry_delays: tuple[float, ...] = OVERLOAD_RETRY_DELAYS_SECONDS,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
         self.model_name = model_name
-        self.fallback_model = fallback_model or os.getenv("GEMINI_FALLBACK_MODEL") or FALLBACK_MODEL
-        self.retry_delay = retry_delay
+        # No built-in fallback: only an explicitly configured model is ever tried.
+        configured = fallback_model or os.getenv("GEMINI_FALLBACK_MODEL") or ""
+        self.fallback_model: Optional[str] = configured.strip() or None
+        self.retry_delays = tuple(retry_delays)
         self.file_processing_timeout = file_processing_timeout
         self._client: Any = None  # created lazily so the app can start without a key
 
@@ -125,6 +127,8 @@ class GeminiClient:
                 raise AIRateLimitError() from exc
             if code in (401, 403) and "API key" in detail:
                 raise AIConfigurationError("The Gemini API key is invalid or not authorized.") from exc
+            if code == 404 and "models/" in detail:  # misconfigured / unavailable model name
+                raise AIConfigurationError(f"The configured Gemini model is not available: {detail}") from exc
             if code is not None and 400 <= code < 500:
                 raise ContentUnavailableError(
                     f"The AI service could not process the provided content: {detail}"
@@ -136,30 +140,43 @@ class GeminiClient:
     def _generate(self, **request: Any) -> Any:
         """``models.generate_content`` with overload resilience (HTTP 503 / "high demand").
 
-        Attempt order: primary model -> primary model again after ``retry_delay``
-        seconds -> ``fallback_model``.  If all are overloaded, raise
-        ``ExternalServiceError`` (503).  Any other error (including 429) is
-        re-raised immediately for :meth:`_call` to translate.
+        1. ``model_name`` is tried, then retried up to ``len(retry_delays)`` times
+           after each backoff delay (default 1 s, 2 s, 4 s).
+        2. Only if a fallback model is explicitly configured (``fallback_model=``
+           or ``GEMINI_FALLBACK_MODEL``) is it tried once as a final attempt.
+        3. If still overloaded, raise ``ExternalServiceError`` (503).
+
+        Any non-overload error from the primary model (including 429 quota
+        errors) is re-raised immediately for :meth:`_call` to translate.
         """
         client = self._get_client()
-        attempts = [self.model_name, self.model_name]
-        if self.fallback_model and self.fallback_model != self.model_name:
-            attempts.append(self.fallback_model)
-
         last_error: Optional[Exception] = None
-        for index, model in enumerate(attempts):
-            if index == 1:
-                time.sleep(self.retry_delay)
+
+        for attempt, delay in enumerate((0.0, *self.retry_delays)):
+            if delay:
+                time.sleep(delay)
             try:
-                return client.models.generate_content(model=model, **request)
+                return client.models.generate_content(model=self.model_name, **request)
             except Exception as exc:
                 if not _is_overloaded(exc):
                     raise
                 last_error = exc
                 logger.warning(
                     "Gemini model %s overloaded (attempt %d/%d): %s",
-                    model, index + 1, len(attempts), getattr(exc, "message", exc),
+                    self.model_name, attempt + 1, len(self.retry_delays) + 1, getattr(exc, "message", exc),
                 )
+
+        if self.fallback_model and self.fallback_model != self.model_name:
+            try:
+                return client.models.generate_content(model=self.fallback_model, **request)
+            except Exception as exc:
+                if _is_quota_error(exc):
+                    raise
+                # Overloaded or misconfigured (e.g. model not found): report the original overload.
+                logger.warning("Fallback Gemini model %s failed: %s", self.fallback_model,
+                               getattr(exc, "message", exc))
+                last_error = exc
+
         raise ExternalServiceError(OVERLOADED_MESSAGE, status_code=503) from last_error
 
     @staticmethod
@@ -323,6 +340,12 @@ class GeminiClient:
             return self._parse_json(response, ReviewResult).model_dump()
 
         return self._call(operation)
+
+
+def _is_quota_error(exc: Exception) -> bool:
+    from google.genai import errors as genai_errors
+
+    return isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) == 429
 
 
 def _is_overloaded(exc: Exception) -> bool:
