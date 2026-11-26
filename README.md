@@ -68,7 +68,7 @@ A responsive, KISS-oriented end-to-end web application for real-time and asynchr
 
 ## Running Automated Tests
 
-To execute the unit, integration, and concurrency test suite (`TC-01` through `TC-18` defined in `TESTING_STRATEGY.md`):
+To execute the unit, integration, and concurrency test suite (`TC-01` through `TC-18` defined in [`docs/TESTING_STRATEGY.md`](docs/TESTING_STRATEGY.md)):
 ```bash
 pytest -v
 ```
@@ -79,17 +79,24 @@ pytest -v
 
 ```text
 ├── main.py                  # FastAPI application entry point and static file mounting
+├── requirements.txt         # Python dependencies
+├── .env.example             # Environment variable template (GEMINI_API_KEY, ...)
 ├── routers/                 # REST API endpoints (Attendance, Engagement, AI Services)
 ├── services/                # Core business logic and domain rule enforcement
 ├── clients/                 # External API wrappers (GeminiClient, GitHubClient)
 ├── database/                # SQLite DatabaseManager and schema initialization
-├── models/                  # Domain entities and request/response schemas
+├── models/                  # Domain entities, request/response schemas, and domain errors
 ├── static/                  # Frontend HTML, CSS, and JS (Lecturer & Student UIs)
+│   ├── index.html           # Lecturer Dashboard (/)
+│   ├── student.html         # Student Mobile View (/student)
+│   ├── css/styles.css       # Shared mobile-first stylesheet
+│   └── js/                  # common.js, lecturer.js, student.js
 ├── tests/                   # Automated pytest, TestClient, and httpx concurrency suites
-├── SOW.md                   # Scope of Work, milestones, and acceptance criteria
-├── SRS.md                   # Software Requirements Specification
-├── Use_Cases.md             # Detailed client stories and alternative flows
-├── ARCHITECTURE.md          # System architecture, SQLite schema, and UML diagrams
-├── TOOLS_REPORT.md          # Technical tools evaluation and real-life test findings
-└── TESTING_STRATEGY.md      # Software Test Plan (STP), Test Description (STD), and traceability
+└── docs/                    # Software engineering documentation
+    ├── SOW.md               # Scope of Work, milestones, and acceptance criteria
+    ├── SRS.md               # Software Requirements Specification
+    ├── Use_Cases.md         # Detailed client stories and alternative flows
+    ├── ARCHITECTURE.md      # System architecture, SQLite schema, and UML diagrams
+    ├── TOOLS_REPORT.md      # Technical tools evaluation and real-life test findings
+    └── TESTING_STRATEGY.md  # Software Test Plan (STP), Test Description (STD), and traceability
 ```

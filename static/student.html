@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#4f46e5">
+  <title>Classroom Assistant — Student</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%234f46e5%27/%3E%3Ctext x=%2716%27 y=%2721%27 font-size=%2713%27 font-family=%27Arial%27 font-weight=%27700%27 fill=%27white%27 text-anchor=%27middle%27%3ECA%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/css/styles.css">
+</head>
+<body>
+  <div id="offline-bar" class="offline-bar" role="status" hidden>You're offline — feedback will be saved and sent automatically when you reconnect.</div>
+
+  <!-- ============================================ One-time registration (REQ-03) -->
+  <section id="gate" class="gate" hidden>
+    <div class="card">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">CA</span><span>Classroom Assistant</span></div>
+      <h1 id="gate-title">Welcome! Who are you?</h1>
+      <p class="muted small" id="gate-text">Enter your details once — they're saved on this device, so next time you'll go straight in.</p>
+      <form id="register-form" class="form" novalidate>
+        <div class="field">
+          <label for="reg-name">Full name</label>
+          <input id="reg-name" type="text" autocomplete="name" maxlength="120" placeholder="Israel Israeli" required>
+          <span class="field-error" id="reg-name-error" hidden>Please enter your full name.</span>
+        </div>
+        <div class="field">
+          <label for="reg-email">Email address</label>
+          <input id="reg-email" type="email" inputmode="email" autocomplete="email" maxlength="254" placeholder="israel@ariel.ac.il" required>
+          <span class="field-error" id="reg-email-error" hidden>Please enter a valid email address (e.g. name@ariel.ac.il).</span>
+        </div>
+        <button class="btn block" type="submit">Confirm</button>
+        <button class="btn secondary block" type="button" id="gate-cancel" hidden>Cancel</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ===================================================================== App -->
+  <div id="app" hidden>
+    <div class="sticky-top">
+      <header class="app-header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">CA</span>
+          <span class="role-badge">Student</span>
+        </div>
+        <div class="header-actions">
+          <span class="user-chip" id="user-chip"></span>
+          <button class="btn ghost small" id="btn-switch" type="button">Switch user</button>
+        </div>
+      </header>
+      <nav class="tabs" role="tablist" aria-label="Student sections">
+        <button class="tab" role="tab" data-tab="checkin">Attendance</button>
+        <button class="tab" role="tab" data-tab="polls">Polls <span class="count-pill" id="polls-pill" hidden>0</span></button>
+        <button class="tab" role="tab" data-tab="feedback">Feedback <span class="count-pill" id="queue-pill" hidden>0</span></button>
+        <button class="tab" role="tab" data-tab="review">Assignment review</button>
+      </nav>
+    </div>
+
+    <main>
+      <!-- Attendance check-in (UC-02) -->
+      <section id="tab-checkin" class="tab-panel" role="tabpanel" aria-label="Attendance">
+        <div class="card">
+          <div class="card-head"><h2>Attendance check-in</h2></div>
+          <div id="checkin-banner" class="banner" aria-live="polite"></div>
+          <p class="muted small" style="margin-top:0.75rem">
+            To check in, scan the QR code on the lecturer's screen with your phone camera. The code changes every 60 seconds.
+          </p>
+          <div class="stat" style="margin-top:0.5rem">
+            <div class="label">Checking in as</div>
+            <div id="checkin-identity" style="font-weight:600"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Live polls (UC-04) -->
+      <section id="tab-polls" class="tab-panel" role="tabpanel" aria-label="Polls" hidden>
+        <div class="card">
+          <div class="card-head">
+            <h2>Open polls</h2>
+            <span class="badge open live">Live</span>
+          </div>
+          <div id="poll-list" class="poll-list"><p class="empty">Loading polls…</p></div>
+        </div>
+      </section>
+
+      <!-- Feedback (UC-05) -->
+      <section id="tab-feedback" class="tab-panel" role="tabpanel" aria-label="Feedback" hidden>
+        <div class="card">
+          <div class="card-head"><h2>Comments &amp; suggestions</h2></div>
+          <p class="card-sub">Share a question, comment or improvement idea with the lecturer. Comments are sent anonymously.</p>
+          <form id="feedback-form" class="form" novalidate>
+            <div class="field">
+              <label for="feedback-text" class="sr-only">Your comment</label>
+              <textarea id="feedback-text" maxlength="2000" placeholder="e.g. Could you show another sequence diagram example?"></textarea>
+              <div class="row" style="justify-content:space-between">
+                <span class="field-error" id="feedback-error" hidden>Please enter a comment before submitting.</span>
+                <span class="hint" id="feedback-counter" style="margin-left:auto">0 / 2000</span>
+              </div>
+            </div>
+            <button class="btn block" id="btn-feedback" type="submit">Submit feedback</button>
+          </form>
+          <div id="feedback-banner" class="banner" hidden style="margin-top:0.75rem"></div>
+          <div id="queue-notice" class="banner warning queue-notice" hidden style="margin-top:0.75rem">
+            <span id="queue-text"></span>
+            <button class="btn secondary small" id="btn-flush" type="button">Send now</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Assignment deep review (UC-07) -->
+      <section id="tab-review" class="tab-panel" role="tabpanel" aria-label="Assignment review" hidden>
+        <div class="card">
+          <div class="card-head"><h2>Check my assignment</h2></div>
+          <p class="card-sub">Get an AI review of your public GitHub repository, compared against other submissions, before you hand it in.</p>
+          <form id="review-form" class="form" novalidate>
+            <input id="review-url" type="url" inputmode="url" placeholder="https://github.com/you/your-assignment" aria-label="GitHub repository URL">
+            <button id="btn-review" class="btn block" type="submit">Analyze &amp; compare assignment</button>
+          </form>
+          <div id="review-banner" class="banner" hidden style="margin-top:0.75rem"></div>
+          <div id="review-result" hidden style="margin-top:1rem"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/js/common.js"></script>
+  <script src="/static/js/student.js"></script>
+</body>
+</html>

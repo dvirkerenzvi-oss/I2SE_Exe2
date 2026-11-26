@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#4f46e5">
+  <title>Classroom Assistant — Lecturer Dashboard</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%234f46e5%27/%3E%3Ctext x=%2716%27 y=%2721%27 font-size=%2713%27 font-family=%27Arial%27 font-weight=%27700%27 fill=%27white%27 text-anchor=%27middle%27%3ECA%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/css/styles.css">
+</head>
+<body>
+  <div class="sticky-top">
+    <header class="app-header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">CA</span>
+        <span>Classroom Assistant</span>
+        <span class="role-badge">Lecturer</span>
+      </div>
+      <div class="header-actions">
+        <a href="/student" target="_blank" rel="noopener">Student view ↗</a>
+      </div>
+    </header>
+    <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+      <button class="tab" role="tab" data-tab="attendance">Attendance</button>
+      <button class="tab" role="tab" data-tab="polls">Live polls <span class="count-pill" id="polls-pill" hidden>0</span></button>
+      <button class="tab" role="tab" data-tab="feedback">Feedback <span class="count-pill" id="feedback-pill" hidden>0</span></button>
+      <button class="tab" role="tab" data-tab="summary">Lecture summary</button>
+      <button class="tab" role="tab" data-tab="review">Assignment review</button>
+    </nav>
+  </div>
+
+  <main>
+    <!-- ============================================================ ATTENDANCE -->
+    <section id="tab-attendance" class="tab-panel" role="tabpanel" aria-label="Attendance">
+      <div class="card">
+        <div class="card-head">
+          <h2>Attendance session</h2>
+          <span id="session-badge" class="badge">No session</span>
+        </div>
+        <div class="row">
+          <button id="btn-start" class="btn success">▶ Start attendance session</button>
+          <button id="btn-stop" class="btn danger" hidden>■ Stop session</button>
+          <button id="btn-reopen" class="btn secondary" hidden>↺ Reopen session</button>
+          <div class="grow"></div>
+          <label class="muted small" for="session-select">Session</label>
+          <select id="session-select" style="width:auto; min-width:9rem" aria-label="Choose session"></select>
+        </div>
+        <div id="attendance-banner" class="banner" hidden style="margin-top:0.75rem"></div>
+
+        <div id="qr-panel" class="qr-wrap" hidden style="margin-top:1rem">
+          <img id="qr-image" class="qr-image" alt="Dynamic attendance QR code — scan to check in">
+          <div class="countdown" aria-live="off">
+            <div class="progress" id="qr-progress"><span></span></div>
+            <span>New code in <strong id="qr-countdown">60</strong>s</span>
+          </div>
+          <p class="muted small break" style="max-width:340px">Scan with your phone camera, or open <span class="mono" id="qr-url"></span></p>
+          <button id="btn-projector" class="btn secondary small" type="button">⛶ Enlarge for projector</button>
+        </div>
+
+        <div class="stats two" style="margin-top:1rem">
+          <div class="stat ok"><div class="label">Registered students</div><div class="value" id="stat-registered">0</div></div>
+          <div class="stat"><div class="label">Session</div><div class="value" id="stat-session" style="font-size:1.2rem">—</div></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- Photo verification (UC-03) -->
+        <div class="card" id="verify-card" hidden>
+          <div class="card-head"><h2>Photo verification</h2></div>
+          <p class="card-sub">Take a photo of the classroom and upload it to compare the head count with the QR check-ins. Upload another photo from a different angle to recalculate.</p>
+          <form id="photo-form" class="form">
+            <div class="field">
+              <label for="photo-input">Classroom photo (JPG / PNG)</label>
+              <input id="photo-input" type="file" accept="image/jpeg,image/png" required>
+            </div>
+            <button id="btn-photo" class="btn" type="submit">Count students in photo</button>
+          </form>
+          <div id="photo-banner" class="banner" hidden style="margin-top:0.75rem"></div>
+          <div id="photo-result" class="result" hidden style="margin-top:1rem">
+            <div class="stats">
+              <div class="stat"><div class="label">QR / list</div><div class="value" id="res-qr">0</div></div>
+              <div class="stat"><div class="label">In photo</div><div class="value" id="res-photo">0</div></div>
+              <div class="stat" id="res-diff-tile"><div class="label">Difference</div><div class="value" id="res-diff">0</div></div>
+            </div>
+            <p id="res-explain" class="small muted"></p>
+            <img id="res-image" class="annotated" alt="Classroom photo with a bounding box around each detected student">
+          </div>
+        </div>
+
+        <!-- Attendance list, manual editing & export -->
+        <div class="card" id="list-card">
+          <div class="card-head">
+            <h2>Attendance list</h2>
+            <a id="export-link" class="btn secondary small" href="#" download aria-disabled="true">⬇ Export Excel (.xlsx)</a>
+          </div>
+          <form id="manual-form" class="form" hidden style="margin-bottom:0.85rem">
+            <div class="row">
+              <input class="grow" id="manual-name" type="text" placeholder="Full name" autocomplete="off" required aria-label="Full name">
+              <input class="grow" id="manual-email" type="email" placeholder="Email" autocomplete="off" required aria-label="Email">
+              <button class="btn small" type="submit">+ Add student</button>
+            </div>
+            <span class="hint">Add a student who was present but could not scan, or remove an erroneous entry before exporting.</span>
+          </form>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>#</th><th>Full name</th><th>Email</th><th>Time</th><th class="actions"><span class="sr-only"></span></th></tr></thead>
+              <tbody id="records-body"><tr><td colspan="5" class="empty">No session yet. Start an attendance session to begin.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ POLLS -->
+    <section id="tab-polls" class="tab-panel" role="tabpanel" aria-label="Live polls" hidden>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>Create a quick poll</h2></div>
+          <form id="poll-form" class="form" novalidate>
+            <div class="field">
+              <label for="poll-question">Question</label>
+              <input id="poll-question" type="text" maxlength="500" placeholder="e.g. Which diagram should we review next?">
+            </div>
+            <div class="field">
+              <label>Answer options (2–4)</label>
+              <div id="poll-options" class="option-inputs"></div>
+              <button id="btn-add-option" class="btn ghost small" type="button" style="justify-self:start">+ Add option</button>
+            </div>
+            <div id="poll-banner" class="banner" hidden></div>
+            <button id="btn-publish" class="btn" type="submit">Publish poll</button>
+          </form>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Polls &amp; live results</h2>
+            <span class="badge open live">Live</span>
+          </div>
+          <div id="poll-list" class="poll-list"><p class="empty">No polls yet.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================= FEEDBACK -->
+    <section id="tab-feedback" class="tab-panel" role="tabpanel" aria-label="Student feedback" hidden>
+      <div class="card">
+        <div class="card-head">
+          <h2>Student comments &amp; suggestions</h2>
+          <span class="badge open live" id="feedback-count">0 comments</span>
+        </div>
+        <p class="card-sub">Comments appear here in chronological order as students submit them (including ones queued while offline).</p>
+        <div id="feedback-feed" class="feed"><p class="empty">No feedback yet.</p></div>
+      </div>
+    </section>
+
+    <!-- ======================================================= LECTURE SUMMARY -->
+    <section id="tab-summary" class="tab-panel" role="tabpanel" aria-label="Lecture summary" hidden>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>Summarize a lecture recording</h2></div>
+          <p class="card-sub">Paste a recording link or upload a video. Uploaded files are processed temporarily and deleted immediately afterwards.</p>
+          <form id="summary-form" class="form" novalidate>
+            <div class="field">
+              <label for="summary-url">Recording URL</label>
+              <input id="summary-url" type="url" placeholder="https://www.youtube.com/watch?v=… or a transcript link">
+            </div>
+            <div class="divider">or</div>
+            <div class="field">
+              <label for="summary-file">Lecture video file</label>
+              <input id="summary-file" type="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,audio/*">
+              <span class="hint">MP4 / WebM (audio files also supported).</span>
+            </div>
+            <div id="summary-banner" class="banner" hidden></div>
+            <button id="btn-summarize" class="btn" type="submit">Summarize lecture</button>
+          </form>
+        </div>
+        <div class="card" id="summary-card" hidden>
+          <div class="card-head">
+            <h2>Lecture summary</h2>
+            <button id="btn-copy-summary" class="btn ghost small" type="button">Copy</button>
+          </div>
+          <div id="summary-result" class="markdown"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================== ASSIGNMENT REVIEW -->
+    <section id="tab-review" class="tab-panel" role="tabpanel" aria-label="Assignment review" hidden>
+      <div class="card">
+        <div class="card-head"><h2>Assignment deep review &amp; comparison</h2></div>
+        <p class="card-sub">Analyze a public GitHub repository and compare it against previously evaluated submissions.</p>
+        <form id="review-form" class="form" novalidate>
+          <div class="row">
+            <input class="grow" id="review-url" type="url" placeholder="https://github.com/owner/repository" aria-label="GitHub repository URL">
+            <button id="btn-review" class="btn" type="submit">Analyze &amp; compare assignment</button>
+          </div>
+        </form>
+        <div id="review-banner" class="banner" hidden style="margin-top:0.75rem"></div>
+        <div id="review-result" hidden style="margin-top:1rem"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/js/common.js"></script>
+  <script src="/static/js/lecturer.js"></script>
+</body>
+</html>
