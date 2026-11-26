@@ -7,7 +7,7 @@ A responsive, KISS-oriented end-to-end web application for real-time and asynchr
 1. **Hybrid Attendance Tracking & Verification:**
    * Auto-refreshing dynamic QR code (60-second token rotation) on the Lecturer Dashboard.
    * One-time student identification (`Full Name` and `Email`) persisted in browser `localStorage` for frictionless entry across all features.
-   * Automated classroom head-counting from uploaded photos via Gemini Vision (`gemini-2.5-flash`), generating a bounding-box annotated preview image for the lecturer alongside a numerical comparison against QR check-ins.
+   * Automated classroom head-counting from uploaded photos via Gemini Vision (`gemini-3.8-flash`), generating a bounding-box annotated preview image for the lecturer alongside a numerical comparison against QR check-ins.
    * Manual attendance list editing (add/remove entries) and `.xlsx` Excel report export (`Full Name`, `Email`).
 2. **Real-Time & Offline Student Feedback Channel:**
    * Chronological student comments and suggestions feed on the lecturer's interface, with automatic client-side queuing (`localStorage`) and auto-sync when connectivity is restored.
@@ -24,7 +24,7 @@ A responsive, KISS-oriented end-to-end web application for real-time and asynchr
 
 * **Backend & Frontend:** Single `Python FastAPI` server serving static `HTML5`, `CSS3`, and `Vanilla JavaScript` views (Lecturer Dashboard & Student Mobile View).
 * **Database & Client State:** Local `SQLite` database (`classroom_assistant.db`) paired with client-side `localStorage` for student credentials and offline feedback queuing.
-* **AI, Vision & Document Processing:** `Google Gemini API` (`gemini-2.5-flash`) for vision head-counting, video/URL summarization, and code review; `Pillow` for bounding-box image annotation; `openpyxl` for `.xlsx` export.
+* **AI, Vision & Document Processing:** `Google Gemini API` (`gemini-3.8-flash`, with automatic `gemini-3.8-flash-lite` fallback on transient HTTP 503 "high demand" errors) for vision head-counting, video/URL summarization, and code review; `Pillow` for bounding-box image annotation; `openpyxl` for `.xlsx` export.
 * **Live Classroom Demo:** Local execution exposed over HTTPS via `Cloudflare Tunnel` (`cloudflared`).
 
 ---
@@ -111,7 +111,7 @@ All **67** automated unit, integration, and concurrency tests (`TC-01` – `TC-1
 * **50 simultaneous poll votes:** completed in **0.073 s** — vote total exactly 50.
 * **Zero** `database is locked` errors or lost records; a burst of 50 identical requests stores exactly one row.
 
-### 2. Classroom Photo Verification (`gemini-2.5-flash` + `Pillow`)
+### 2. Classroom Photo Verification (`gemini-3.8-flash` + `Pillow`)
 * **Automated (mocked Gemini):** the comparison of QR count vs. photo count, bounding-box drawing with `Pillow`, rejection of non-image files, and processing in under 10 seconds are all verified (`TC-06`).
 * **Live run on the 38-student reference photo with the final system:** *pending — detected count to be recorded.* The tool-evaluation experiment in [`docs/TOOLS_REPORT.md`](docs/TOOLS_REPORT.md) §3.1 detected 34–38 students in 3–4 seconds. It can be reproduced with:
   `RUN_LIVE_TESTS=1 CLASSROOM_PHOTO_PATH=<photo> pytest -m live`
@@ -134,7 +134,7 @@ Live LLM-quality acceptance (`NFR-04`, `TC-15`) is documented in [`docs/TOOLS_RE
 The KISS architecture delivered every planned feature with **zero paid infrastructure**:
 * **FastAPI + static HTML/JS:** a single process with no build step.
 * **SQLite:** built into Python, and handled the 50-request concurrency target with no lock errors.
-* **`gemini-2.5-flash`:** one free-tier API covers photo head-counting, lecture summarization, and code review.
+* **`gemini-3.8-flash`:** one free-tier API covers photo head-counting, lecture summarization, and code review.
 * **`cloudflared`:** a free HTTPS tunnel for the live classroom demo.
 
 All functional requirements and the performance, concurrency, and usability targets were verified by the automated tests and the browser run. The two accuracy criteria that depend on the live model (`NFR-03` photo count, `NFR-04` review accuracy) remain to be confirmed in the final live acceptance run.

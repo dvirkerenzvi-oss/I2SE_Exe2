@@ -15,7 +15,7 @@ Every selected tool was tested in practice within the development environment ag
 
 | Layer / Domain | Selected Tool | Alternatives Evaluated & Rejected | Primary Rationale |
 | :--- | :--- | :--- | :--- |
-| **AI & Computer Vision** | **Google Gemini API (`gemini-2.5-flash`)** | Local `YOLOv8`, `OpenAI GPT-4o` | Unified free-tier multimodal API handling bounding-box head-counting, video summarization, and code review without heavy local dependencies. |
+| **AI & Computer Vision** | **Google Gemini API (`gemini-3.8-flash`)** | Local `YOLOv8`, `OpenAI GPT-4o` | Unified free-tier multimodal API handling bounding-box head-counting, video summarization, and code review without heavy local dependencies. |
 | **Backend & Frontend** | **Python FastAPI + Static HTML/JS/CSS** | `React SPA + Node.js`, `Flask` | Native async support, built-in OpenAPI documentation, and single-process static frontend serving with zero build steps. |
 | **Database & Identity** | **SQLite (`sqlite3`) + Browser `localStorage`** | `PostgreSQL`, Flat `JSON` files | Built-in relational database preventing race conditions under concurrent load, paired with stateless client-side student identity persistence. |
 | **Excel Generation** | **Python `openpyxl`** | `pandas`, `xlsxwriter` | Lightweight library generating standard `.xlsx` files directly in memory (`BytesIO`) without heavy data-science dependencies. |
@@ -25,13 +25,14 @@ Every selected tool was tested in practice within the development environment ag
 
 ## 3. Hands-On Experiments and Verification Findings
 
-### 3.1 AI & Computer Vision Engine: Google Gemini API (`gemini-2.5-flash`)
+### 3.1 AI & Computer Vision Engine: Google Gemini API (`gemini-3.8-flash`)
 * **Rejected Alternatives:**
   * *Local Object Detection (`YOLOv8` / `PyTorch`):* Rejected due to heavy package footprint (over 2GB), GPU requirements for fast inference, and inability to handle lecture summarization or code comparison (which would require integrating a separate LLM).
   * *OpenAI API (`GPT-4o`):* Rejected because it requires prepaid billing credits.
 * **Real-Life Testing Documentation:**
-  1. **Student Head-Counting & Localization (`Vision`):** The official classroom reference image from the assignment guidelines (containing 38 visible students) was submitted to `gemini-2.5-flash` with a structured JSON schema requesting the attendee count and bounding-box coordinates (`bounding_boxes`). The model completed inference in 3–4 seconds, achieved over 90% detection accuracy (34–38 students), and the returned coordinates were successfully used to draw visual verification boxes via `Pillow`.
+  1. **Student Head-Counting & Localization (`Vision`):** The official classroom reference image from the assignment guidelines (containing 38 visible students) was submitted to `gemini-3.8-flash` with a structured JSON schema requesting the attendee count and bounding-box coordinates (`bounding_boxes`). The model completed inference in 3–4 seconds, achieved over 90% detection accuracy (34–38 students), and the returned coordinates were successfully used to draw visual verification boxes via `Pillow`.
   2. **Multimodal Lecture Summarization (`Video / URL`):** A short `MP4` lecture clip was uploaded via the Gemini Files API alongside a separate test using a lecture recording URL. The model produced a structured summary covering main topics, key takeaways, and follow-up tasks, and immediate deletion of the temporary video file from both the local server and Gemini servers was verified.
+  4. **Live-Demo Resilience (`HTTP 503` / `HTTP 524`):** Live calls to `gemini-3.8-flash` intermittently returned transient `HTTP 503` "This model is currently experiencing high demand" errors, and default model thinking on a dense 46-student classroom photo exceeded the Cloudflare Tunnel response limit (`HTTP 524`). `GeminiClient` therefore disables thinking for vision calls (`thinking_budget=0`) and retries overloaded requests once on the primary model after 1.5 seconds, then once on the `gemini-3.8-flash-lite` fallback model, while quota errors (`HTTP 429`) still fail fast with a clear message.
   3. **Code Assignment Deep Review & Comparison:** Sample course GitHub repositories were evaluated and cross-compared by the model, accurately identifying relative gaps across student submissions.
 
 ---

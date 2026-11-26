@@ -1,15 +1,21 @@
 """Google Gemini API wrapper (ARCHITECTURE.md §2.3 — GeminiClient).
 
-All AI work goes through ``gemini-2.5-flash`` via the official ``google-genai``
+All AI work goes through ``gemini-3.8-flash`` via the official ``google-genai``
 SDK: classroom head-counting with bounding boxes (REQ-08), lecture recording /
 video summarization (REQ-19) and assignment comparison (REQ-22).  API quota
 errors (HTTP 429) and other failures are translated into domain errors so the
 application never crashes on them (REQ-20).
+
+Resilience for the live classroom demo: transient "model overloaded" errors
+(HTTP 503 / "high demand") are retried once on the primary model after a short
+delay, then once on ``gemini-3.8-flash-lite`` before giving up.  Quota errors
+(HTTP 429) fail fast without retries.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -25,7 +31,12 @@ from models.schemas import HeadCountResult, ReviewResult
 
 T = TypeVar("T")
 
-DEFAULT_MODEL = "gemini-2.5-flash"
+logger = logging.getLogger("classroom_assistant.gemini")
+
+DEFAULT_MODEL = "gemini-3.8-flash"
+FALLBACK_MODEL = "gemini-3.8-flash-lite"
+OVERLOAD_RETRY_DELAY_SECONDS = 1.5
+OVERLOADED_MESSAGE = "The AI model is currently experiencing high demand. Please try again in a moment."
 CONTENT_UNAVAILABLE_SENTINEL = "CONTENT_UNAVAILABLE"
 YOUTUBE_URL_PATTERN = re.compile(r"^https?://(www\.|m\.)?(youtube\.com|youtu\.be)/", re.IGNORECASE)
 
@@ -67,16 +78,20 @@ REVIEW_INSTRUCTIONS = (
 
 
 class GeminiClient:
-    """Encapsulates all communication with ``gemini-2.5-flash``."""
+    """Encapsulates all communication with ``gemini-3.8-flash``."""
 
     def __init__(
         self,
         api_key: Optional[str] = None,
         model_name: str = DEFAULT_MODEL,
         file_processing_timeout: float = 300.0,
+        fallback_model: Optional[str] = None,
+        retry_delay: float = OVERLOAD_RETRY_DELAY_SECONDS,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
         self.model_name = model_name
+        self.fallback_model = fallback_model or os.getenv("GEMINI_FALLBACK_MODEL") or FALLBACK_MODEL
+        self.retry_delay = retry_delay
         self.file_processing_timeout = file_processing_timeout
         self._client: Any = None  # created lazily so the app can start without a key
 
@@ -91,7 +106,12 @@ class GeminiClient:
         return self._client
 
     def _call(self, operation: Callable[[], T]) -> T:
-        """Run an SDK call, translating SDK / network errors into domain errors."""
+        """Run an operation, translating SDK / network errors into domain errors.
+
+        HTTP 429 quota errors fail fast as ``AIRateLimitError`` (no retries).
+        Model-overload retries happen inside :meth:`_generate`, around each
+        ``generate_content`` call, so e.g. an uploaded video is never re-uploaded.
+        """
         from google.genai import errors as genai_errors
 
         try:
@@ -112,6 +132,35 @@ class GeminiClient:
             raise ExternalServiceError(f"The AI service failed: {detail}") from exc
         except Exception as exc:  # network errors, timeouts, malformed responses
             raise ExternalServiceError(f"The AI service request failed: {exc}") from exc
+
+    def _generate(self, **request: Any) -> Any:
+        """``models.generate_content`` with overload resilience (HTTP 503 / "high demand").
+
+        Attempt order: primary model -> primary model again after ``retry_delay``
+        seconds -> ``fallback_model``.  If all are overloaded, raise
+        ``ExternalServiceError`` (503).  Any other error (including 429) is
+        re-raised immediately for :meth:`_call` to translate.
+        """
+        client = self._get_client()
+        attempts = [self.model_name, self.model_name]
+        if self.fallback_model and self.fallback_model != self.model_name:
+            attempts.append(self.fallback_model)
+
+        last_error: Optional[Exception] = None
+        for index, model in enumerate(attempts):
+            if index == 1:
+                time.sleep(self.retry_delay)
+            try:
+                return client.models.generate_content(model=model, **request)
+            except Exception as exc:
+                if not _is_overloaded(exc):
+                    raise
+                last_error = exc
+                logger.warning(
+                    "Gemini model %s overloaded (attempt %d/%d): %s",
+                    model, index + 1, len(attempts), getattr(exc, "message", exc),
+                )
+        raise ExternalServiceError(OVERLOADED_MESSAGE, status_code=503) from last_error
 
     @staticmethod
     def _parse_json(response: Any, schema: type[T]) -> T:
@@ -137,14 +186,15 @@ class GeminiClient:
         from google.genai import types
 
         def operation() -> tuple[int, list[list[int]]]:
-            response = self._get_client().models.generate_content(
-                model=self.model_name,
+            response = self._generate(
                 contents=[types.Part.from_bytes(data=image_bytes, mime_type=mime_type), HEAD_COUNT_PROMPT],
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=HeadCountResult,
                     temperature=0.0,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),  # NFR-02 latency
+                    # No thinking: keeps dense-photo head-counts well under NFR-02's 10 s
+                    # (and under the Cloudflare tunnel's 100 s / HTTP 524 limit).
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
                 ),
             )
             result = self._parse_json(response, HeadCountResult)
@@ -166,10 +216,8 @@ class GeminiClient:
         source = text_or_url.strip()
 
         def operation() -> str:
-            client = self._get_client()
             if YOUTUBE_URL_PATTERN.match(source):
-                response = client.models.generate_content(
-                    model=self.model_name,
+                response = self._generate(
                     contents=[
                         types.Part(file_data=types.FileData(file_uri=source)),
                         "Summarize this lecture recording.\n" + SUMMARY_INSTRUCTIONS,
@@ -178,8 +226,7 @@ class GeminiClient:
                 return self._extract_text(response)
 
             if re.match(r"^https?://", source, re.IGNORECASE):
-                response = client.models.generate_content(
-                    model=self.model_name,
+                response = self._generate(
                     contents=(
                         f"Read the lecture recording / transcript available at {source} and "
                         "summarize it.\n" + SUMMARY_INSTRUCTIONS
@@ -189,8 +236,7 @@ class GeminiClient:
                 self._ensure_url_retrieved(response)
                 return self._extract_text(response)
 
-            response = client.models.generate_content(
-                model=self.model_name,
+            response = self._generate(
                 contents="Summarize this lecture transcript.\n" + SUMMARY_INSTRUCTIONS + "\n\n" + source,
             )
             return self._extract_text(response)
@@ -230,8 +276,7 @@ class GeminiClient:
                     uploaded = client.files.get(name=uploaded.name)
                 if _state_name(uploaded) == "FAILED":
                     raise ContentUnavailableError("The AI service could not process the uploaded video file.")
-                response = client.models.generate_content(
-                    model=self.model_name,
+                response = self._generate(  # retries reuse the single uploaded file
                     contents=[uploaded, "Summarize this lecture recording.\n" + SUMMARY_INSTRUCTIONS],
                 )
                 return self._extract_text(response)
@@ -267,8 +312,7 @@ class GeminiClient:
         )
 
         def operation() -> dict:
-            response = self._get_client().models.generate_content(
-                model=self.model_name,
+            response = self._generate(
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -279,6 +323,25 @@ class GeminiClient:
             return self._parse_json(response, ReviewResult).model_dump()
 
         return self._call(operation)
+
+
+def _is_overloaded(exc: Exception) -> bool:
+    """True for transient model-capacity errors (HTTP 503 / UNAVAILABLE / "high demand").
+
+    HTTP 429 (quota exhausted) is deliberately *not* treated as overload.
+    """
+    from google.genai import errors as genai_errors
+
+    if not isinstance(exc, genai_errors.APIError):
+        return False
+    code = getattr(exc, "code", None)
+    if code == 429:
+        return False
+    if code == 503:
+        return True
+    status = str(getattr(exc, "status", "") or "").upper()
+    message = str(getattr(exc, "message", "") or exc).lower()
+    return status == "UNAVAILABLE" or "high demand" in message or "overloaded" in message
 
 
 def _state_name(file_obj: Any) -> str:

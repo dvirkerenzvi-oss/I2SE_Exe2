@@ -7,7 +7,7 @@
 * **Application Tier (Backend):** A lightweight **Python FastAPI** RESTful server exposing JSON endpoints, managing active attendance session tokens, and orchestrating external integrations.
 * **Data Persistence Tier (Database):** A single local **SQLite** relational database file (`classroom_assistant.db`) accessed via Python's built-in `sqlite3` module with thread-safe connection handling to satisfy concurrency requirements (`NFR-05`: 50 concurrent requests) without external database infrastructure.
 * **External Systems:**
-  1. **Google Gemini API (`google-genai` / `gemini-2.5-flash`):** Unified multimodal AI engine handling classroom photo head-counting and bounding-box localization (Vision), lecture recording/video summarization (Audio/Video/Text), and GitHub assignment cross-comparison (Code Review).
+  1. **Google Gemini API (`google-genai` / `gemini-3.8-flash`):** Unified multimodal AI engine handling classroom photo head-counting and bounding-box localization (Vision), lecture recording/video summarization (Audio/Video/Text), and GitHub assignment cross-comparison (Code Review).
   2. **GitHub REST API:** Read-only retrieval of repository file trees and source files (`README.md`, code files) from public student repository URLs.
 * **Live Classroom Demo Deployment:** The FastAPI server runs locally on the lecturer's machine (`localhost:8000`) and is exposed over a secure public HTTPS URL (`https://*.trycloudflare.com`) via **Cloudflare Tunnel (`cloudflared`)** so students can connect via their smartphones in class.
 
@@ -28,7 +28,7 @@ The backend codebase is organized into 4 modular layers:
    * `LectureSummaryService`: Processes lecture recording URLs or temporary video uploads (`REQ-18`), delegates multimodal summarization to `GeminiClient`, and guarantees immediate deletion of temporary video files upon completion (`try ... finally` cleanup, zero permanent video storage).
    * `AssignmentReviewService`: Retrieves repository files via `GitHubClient`, fetches prior evaluation summaries from SQLite, runs comparative analysis via `GeminiClient`, and stores the new summary (`REQ-21`–`REQ-24`).
 3. **External Integration Clients (`clients/`):**
-   * `GeminiClient`: Encapsulates all communication with `gemini-2.5-flash` (photo head-counting with bounding-box coordinates, lecture/video summarization, assignment comparison), including structured output parsing and graceful error handling for API quota/rate limits (`HTTP 429`).
+   * `GeminiClient`: Encapsulates all communication with `gemini-3.8-flash` (photo head-counting with bounding-box coordinates, lecture/video summarization, assignment comparison), including structured output parsing and graceful error handling for API quota/rate limits (`HTTP 429`, failing fast without retries). Transient model-overload errors (`HTTP 503` / "high demand") are retried once on `gemini-3.8-flash` after a short delay (1.5 s) and then once on the `gemini-3.8-flash-lite` fallback model (configurable via `GEMINI_FALLBACK_MODEL`); vision calls disable model thinking (`thinking_budget=0`) to keep head-counting under the 10-second `NFR-02` target.
    * `GitHubClient`: Parses GitHub repository URLs and fetches relevant project files via the public GitHub REST API.
 4. **Data Persistence & Domain Models (`database/` & `models/`):**
    * `DatabaseManager`: Initializes SQLite tables and executes parameterized SQL queries safely.
@@ -428,7 +428,7 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | **Backend & Frontend** | Python FastAPI + Static HTML/JS/CSS | Separate React SPA + Node.js server | Single deployable process, built-in OpenAPI docs, zero build-step complexity (`SRS §2.4`). |
 | **Database & User Identity** | Local SQLite (`sqlite3`) + Client `localStorage` | Server-side `users` table / JSON files | Built into Python, handles 50 concurrent requests safely (`NFR-05`), and keeps student one-time login stateless on the server (`SRS §2.4`). |
-| **Vision & AI** | Unified Google Gemini API (`gemini-2.5-flash`) + `Pillow` | Local YOLOv8 (`torch`) + separate LLM | Eliminates heavy PyTorch dependencies while handling bounding-box image head-counting, video summarization, and code review in one free-tier client (`SOW §6`). |
+| **Vision & AI** | Unified Google Gemini API (`gemini-3.8-flash`) + `Pillow` | Local YOLOv8 (`torch`) + separate LLM | Eliminates heavy PyTorch dependencies while handling bounding-box image head-counting, video summarization, and code review in one free-tier client (`SOW §6`). |
 | **Demo Hosting** | Localhost + `cloudflared` | Free-tier cloud PaaS (Render) | Free (`$0`), avoids 512MB RAM limits and 40-second cold-start delays during live classroom presentation. |
 
 ### 6.2 Traceability Matrix (SRS & Use Cases → Components)

@@ -120,7 +120,7 @@ def test_tc12_gemini_client_uploads_summarizes_and_deletes_remote_file(tmp_path)
 
     assert summary == "## Main Topics\n- Polymorphism"
     assert sdk.files.upload.call_args.kwargs["file"] == str(video)
-    assert sdk.models.generate_content.call_args.kwargs["model"] == "gemini-2.5-flash"
+    assert sdk.models.generate_content.call_args.kwargs["model"] == "gemini-3.8-flash"
     sdk.files.delete.assert_called_once_with(name="files/abc123")
 
 
