@@ -100,3 +100,41 @@ pytest -v
     ├── TOOLS_REPORT.md      # Technical tools evaluation and real-life test findings
     └── TESTING_STRATEGY.md  # Software Test Plan (STP), Test Description (STD), and traceability
 ```
+
+---
+
+## Assignment Results & Conclusion
+
+### 1. Automated Test Suite (`pytest`)
+All **67** automated unit, integration, and concurrency tests (`TC-01` – `TC-18`) pass in ~6 seconds with **0 failures**, using an isolated `:memory:` SQLite database and mocked Gemini/GitHub clients (zero API quota). Two opt-in live acceptance tests (`TC-06`, `TC-15`) are skipped by default.
+* **50 simultaneous attendance check-ins:** completed in **0.077 s** — all `200 OK`, exactly 50 rows stored.
+* **50 simultaneous poll votes:** completed in **0.073 s** — vote total exactly 50.
+* **Zero** `database is locked` errors or lost records; a burst of 50 identical requests stores exactly one row.
+
+### 2. Classroom Photo Verification (`gemini-2.5-flash` + `Pillow`)
+* **Automated (mocked Gemini):** the comparison of QR count vs. photo count, bounding-box drawing with `Pillow`, rejection of non-image files, and processing in under 10 seconds are all verified (`TC-06`).
+* **Live run on the 38-student reference photo with the final system:** *pending — detected count to be recorded.* The tool-evaluation experiment in [`docs/TOOLS_REPORT.md`](docs/TOOLS_REPORT.md) §3.1 detected 34–38 students in 3–4 seconds. It can be reproduced with:
+  `RUN_LIVE_TESTS=1 CLASSROOM_PHOTO_PATH=<photo> pytest -m live`
+
+### 3. Live Poll Latency & Offline Feedback
+Verified end-to-end in a real browser (headless Microsoft Edge driving both the Lecturer and the Student views):
+* A student's vote appeared on the lecturer's results chart in **0.04–0.82 s**, under the 2-second target (`NFR-01`).
+* Feedback submitted while offline was queued in `localStorage` and synced automatically, in order, on reconnection (`REQ-13`).
+
+### 4. Lecture Summary & GitHub Assignment Comparison
+Verified with mocked Gemini/GitHub APIs (`TC-12` – `TC-16`). These tests check the processing steps — routing, error handling, and file cleanup — not the quality of the LLM's output:
+* Summaries from both recording URLs and uploaded MP4/WebM files. The temporary video file is deleted in a `try ... finally` block, even when Gemini fails, and the remote Gemini file is deleted too.
+* Invalid input, unsupported files, and Gemini `HTTP 429` quota errors return clear error messages instead of crashing.
+* The first submission receives an independent analysis; later submissions are compared against stored peer reviews.
+* Private or invalid repositories are rejected before Gemini is called.
+
+Live LLM-quality acceptance (`NFR-04`, `TC-15`) is documented in [`docs/TOOLS_REPORT.md`](docs/TOOLS_REPORT.md) §3.1. It can be re-run with the opt-in `pytest -m live` test.
+
+### 5. Reflection
+The KISS architecture delivered every planned feature with **zero paid infrastructure**:
+* **FastAPI + static HTML/JS:** a single process with no build step.
+* **SQLite:** built into Python, and handled the 50-request concurrency target with no lock errors.
+* **`gemini-2.5-flash`:** one free-tier API covers photo head-counting, lecture summarization, and code review.
+* **`cloudflared`:** a free HTTPS tunnel for the live classroom demo.
+
+All functional requirements and the performance, concurrency, and usability targets were verified by the automated tests and the browser run. The two accuracy criteria that depend on the live model (`NFR-03` photo count, `NFR-04` review accuracy) remain to be confirmed in the final live acceptance run.
