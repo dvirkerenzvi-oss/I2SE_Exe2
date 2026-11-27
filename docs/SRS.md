@@ -67,7 +67,7 @@ The system is a standalone web application independent of university platforms (
 * **REQ-17 (Priority: Medium):** The system shall update and display the vote distribution (count and percentage per option) on the lecturer's interface in real time, and allow the lecturer to close a poll to lock it against further votes.
 
 #### Module 4: Lecture Recording Summary
-* **REQ-18 (Priority: Medium):** The system shall allow the lecturer to input a URL link to a lecture recording or upload a lecture video file (e.g., MP4/WebM) and submit it for temporary processing (with immediate file deletion upon completion).
+* **REQ-18 (Priority: Medium):** The system shall allow the lecturer to input a URL link to a lecture recording (including a public Zoom cloud-recording share link) or upload a lecture video, audio, or transcript file (e.g., MP4/WebM, MP3, `.vtt`/`.srt`/`.txt`) and submit it for temporary processing (with immediate file deletion upon completion).
 * **REQ-19 (Priority: Medium):** The system shall generate and display a structured textual summary outlining main lecture topics, key takeaways, and follow-up tasks using an LLM.
 * **REQ-20 (Priority: Low - Edge Case):** If the submitted URL is invalid/inaccessible, the uploaded file format is unsupported, or the external AI service reaches its rate limit, the system shall display a clear, non-crashing error message to the user.
 
@@ -82,7 +82,8 @@ The system is a standalone web application independent of university platforms (
 ### 3.2 External Interfaces
 * **User Interface (UI):** A responsive, mobile-first web interface featuring a Lecturer View and a Student View.
 * **Application Programming Interfaces (APIs):**
-  * **LLM & Multimodal Vision API (Google Gemini):** Used for automated classroom photo head-counting and bounding-box localization (`REQ-08`), lecture recording/video summarization (`REQ-19`), and assignment comparison (`REQ-22`).
+  * **Local Computer Vision Model (`YOLOX-s` via OpenCV DNN):** Executed on the server's CPU for automated classroom photo head-counting and bounding-box localization (`REQ-08`); requires no cloud API or API key.
+  * **LLM & Speech-to-Text API (Groq: `openai/gpt-oss-120b`, `whisper-large-v3-turbo`):** Used for lecture recording transcription and structured summarization (`REQ-18`, `REQ-19`) and assignment comparison (`REQ-22`).
   * **GitHub REST API:** Used to fetch repository file trees and file contents from submitted GitHub URLs (`REQ-22`).
 
 ---

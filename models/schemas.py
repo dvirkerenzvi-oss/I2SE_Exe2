@@ -1,4 +1,4 @@
-"""Request / response schemas (Pydantic) and Gemini structured-output schemas."""
+"""Request / response schemas (Pydantic) and the LLM structured-output (JSON) schema."""
 
 from __future__ import annotations
 
@@ -78,9 +78,7 @@ class PhotoVerificationResponse(BaseModel):
     discrepancy: int
     annotated_image_base64: str
     annotated_image_mime: str = "image/jpeg"
-    fallback_used: bool = False  # True when the local OpenCV detector replaced Gemini
-    detection_method: str = "gemini"  # "gemini" | "opencv"
-    note: Optional[str] = None
+    detection_method: str = "yolox-s"  # local OpenCV DNN person detector (no cloud API)
 
 
 # ==================================================================== Polls
@@ -137,22 +135,13 @@ class AssignmentReviewRequest(BaseModel):
 
 
 class LectureSummaryResponse(BaseModel):
-    source: str  # "url" | "video"
+    source: str  # "url" | "upload"
+    input_kind: str  # "transcript" (parsed captions/text) | "audio" (transcribed by Whisper)
+    transcript_chars: int
     summary: str
 
 
-# ===================================== Gemini structured-output (response_schema)
-class DetectedPerson(BaseModel):
-    """One detected student; ``box_2d`` = [ymin, xmin, ymax, xmax] normalized to 0-1000."""
-
-    box_2d: list[int]
-
-
-class HeadCountResult(BaseModel):
-    count: int
-    people: list[DetectedPerson]
-
-
+# ============================================== LLM structured output (JSON mode)
 class ReviewResult(BaseModel):
     overall_summary: str
     strengths: list[str]

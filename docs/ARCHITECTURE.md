@@ -6,9 +6,29 @@
   * **Client-Side Session Persistence (`localStorage`):** Upon a student's first visit to the web application (whether via direct URL or QR scan), they complete a one-time identification form (`Full Name` and `Email`), which is saved in the browser's `localStorage`. All subsequent visits bypass the login screen automatically across all student features (QR attendance check-in, live polls, feedback comments, and assignment deep review), with an option to switch user details if needed.
 * **Application Tier (Backend):** A lightweight **Python FastAPI** RESTful server exposing JSON endpoints, managing active attendance session tokens, and orchestrating external integrations.
 * **Data Persistence Tier (Database):** A single local **SQLite** relational database file (`classroom_assistant.db`) accessed via Python's built-in `sqlite3` module with thread-safe connection handling to satisfy concurrency requirements (`NFR-05`: 50 concurrent requests) without external database infrastructure.
+* **Hybrid AI Architecture (Edge Vision + Cloud Language):**
+  * **Edge Computer Vision (in-process, zero cloud tokens):** `VisionDetector` runs the **`YOLOX-s`** COCO person-detection model (ONNX, Apache-2.0, official OpenCV Zoo release) with **OpenCV DNN** on the server's CPU. The 35.9 MB model is downloaded once into `.cache/models/`, verified against a pinned SHA-256, and loaded in a background thread at application startup. Photo head-counting therefore consumes no API quota and works even when cloud AI services are rate-limited.
+  * **Cloud Language & Speech AI:** `GroqClient` calls Groq's OpenAI-compatible REST API (`httpx`) — **`openai/gpt-oss-120b`** for structured Hebrew/English lecture summaries and cross-repository code review, and **`whisper-large-v3-turbo`** for speech-to-text of chunked mono audio extracted from recordings with `ffmpeg` (bundled by `imageio-ffmpeg`).
+
+```mermaid
+flowchart LR
+    subgraph Server["FastAPI server (lecturer's machine)"]
+        AS[AttendanceService] --> VD["VisionDetector<br/>YOLOX-s · OpenCV DNN · CPU"]
+        LS[LectureSummaryService] --> FF["AudioExtractor<br/>ffmpeg → 16 kHz mono MP3"]
+        LS --> RC["RecordingClient<br/>Zoom / transcript / media URLs"]
+        LS --> GQ[GroqClient]
+        RS[AssignmentReviewService] --> GQ
+        RS --> GH[GitHubClient]
+    end
+    GQ -->|"gpt-oss-120b · whisper-large-v3-turbo"| GROQ[(Groq Cloud API)]
+    GH --> GITHUB[(GitHub REST API)]
+    RC --> ZOOM[(Zoom cloud recordings)]
+```
+
 * **External Systems:**
-  1. **Google Gemini API (`google-genai` / `gemini-3.8-flash`):** Unified multimodal AI engine handling classroom photo head-counting and bounding-box localization (Vision), lecture recording/video summarization (Audio/Video/Text), and GitHub assignment cross-comparison (Code Review).
-  2. **GitHub REST API:** Read-only retrieval of repository file trees and source files (`README.md`, code files) from public student repository URLs.
+  1. **Groq Cloud API (`GROQ_API_KEY`):** Chat Completions (`openai/gpt-oss-120b`, low reasoning effort, JSON mode for reviews) and Audio Transcriptions (`whisper-large-v3-turbo`).
+  2. **GitHub REST API:** Read-only retrieval of repository file trees and source files (`README.md`, `docs/`, entry points, code files) from public student repository URLs.
+  3. **Zoom Cloud Recordings (read-only):** Public university share links (`zoom.us/rec/share/...`) are resolved to their embedded transcript (VTT) track or MP4 stream — no Zoom account API integration (`SOW §3`).
 * **Live Classroom Demo Deployment:** The FastAPI server runs locally on the lecturer's machine (`localhost:8000`) and is exposed over a secure public HTTPS URL (`https://*.trycloudflare.com`) via **Cloudflare Tunnel (`cloudflared`)** so students can connect via their smartphones in class.
 
 ---
@@ -20,19 +40,24 @@ The backend codebase is organized into 4 modular layers:
 1. **API / Controller Layer (`routers/`):** Handles incoming HTTP/REST requests from the frontend and delegates execution to the service layer:
    * `AttendanceRouter`: Start/stop/reopen attendance sessions, retrieve the active QR token, record student check-ins, upload classroom photos for head-counting and bounding-box preview generation, manually add/remove students, and export `.xlsx` reports.
    * `EngagementRouter`: Create and close live polls, cast student votes, submit feedback comments, and retrieve chronological feedback lists.
-   * `AIServicesRouter`: Summarize lecture recordings (via URL or temporary video file upload) and run comparative assignment reviews on GitHub repositories.
+   * `AIServicesRouter`: Summarize lecture recordings (Zoom share link / recording URL, or an uploaded video, audio or `.vtt`/`.srt`/`.txt` transcript file) and run comparative assignment reviews on GitHub repositories.
 2. **Business Logic / Service Layer (`services/`):** Enforces all domain rules defined in `SRS.md` and `Use_Cases.md`:
-   * `AttendanceService`: Enforces the single-active-session constraint (`REQ-01`), generates and validates 60-second expiring QR tokens (`REQ-02`, `REQ-04`), prevents duplicate check-ins by email against the active session attendance list (`REQ-05`), draws bounding boxes over detected students using `Pillow` and compares QR count vs. photo count (`REQ-08`, `REQ-09`), and generates two-column Excel spreadsheets via `openpyxl` (`REQ-11`).
+   * `AttendanceService`: Enforces the single-active-session constraint (`REQ-01`), generates and validates 60-second expiring QR tokens (`REQ-02`, `REQ-04`), prevents duplicate check-ins by email against the active session attendance list (`REQ-05`), validates and EXIF-rotates classroom photos, delegates person detection to the injected `VisionDetector`, draws bounding boxes over detected students using `Pillow` and compares QR count vs. photo count (`REQ-08`, `REQ-09`), and generates two-column Excel spreadsheets via `openpyxl` (`REQ-11`).
    * `PollService`: Manages multiple concurrent open polls (`REQ-15`), enforces a single vote per student email per poll (`REQ-16`), calculates real-time vote distributions (`REQ-17`), and locks closed polls.
    * `FeedbackService`: Persists student feedback comments and retrieves them chronologically (`REQ-12`, `REQ-14`).
-   * `LectureSummaryService`: Processes lecture recording URLs or temporary video uploads (`REQ-18`), delegates multimodal summarization to `GeminiClient`, and guarantees immediate deletion of temporary video files upon completion (`try ... finally` cleanup, zero permanent video storage).
-   * `AssignmentReviewService`: Retrieves repository files via `GitHubClient`, fetches prior evaluation summaries from SQLite, runs comparative analysis via `GeminiClient`, and stores the new summary (`REQ-21`–`REQ-24`).
+   * `LectureSummaryService` (`services/lecture_service.py`): Turns any lecture input into a plain-text transcript (`REQ-18`) — transcript files and Zoom transcript tracks are parsed directly (`services/transcript_parser.py`: timestamps stripped, speakers merged); video/audio is converted by `AudioExtractor` into 20-minute 16 kHz mono MP3 segments and transcribed by `GroqClient` (Whisper) — then requests a structured summary from `GroqClient` (`REQ-19`). All temporary files live in one per-request work directory that is deleted in a `try ... finally` block (zero persistent media storage).
+   * `AssignmentReviewService` (`services/assignment_service.py`): Retrieves a `RepositorySnapshot` via `GitHubClient`, condenses it into a context of at most **12,000 characters** (README → `docs/` → directory tree → entry-point files → manifests → other sources), fetches compact prior evaluation summaries from SQLite, runs the comparative JSON review via `GroqClient`, and stores the new summary (`REQ-21`–`REQ-24`).
 3. **External Integration Clients (`clients/`):**
-   * `GeminiClient`: Encapsulates all communication with `gemini-3.8-flash` (photo head-counting with bounding-box coordinates, lecture/video summarization, assignment comparison), including structured output parsing and graceful error handling for API quota/rate limits (`HTTP 429`, failing fast without retries). Transient model-overload errors (`HTTP 503` / "high demand") are retried up to 3 times on `gemini-3.8-flash` with exponential backoff (1 s, 2 s, 4 s); an alternative model is tried as a final fallback only if `GEMINI_FALLBACK_MODEL` is explicitly configured; vision calls disable model thinking (`thinking_budget=0`) to keep head-counting under the 10-second `NFR-02` target.
-   * `GitHubClient`: Parses GitHub repository URLs and fetches relevant project files via the public GitHub REST API.
+   * `VisionDetector` (`clients/vision_detector.py`): Local `YOLOX-s` person detector executed by OpenCV DNN (letterboxed 640×640 input; whole photo plus overlapping tiles for large, dense classroom photos; non-maximum and containment suppression). Returns resolution-independent bounding boxes and raises `VisionUnavailableError` (`HTTP 503`) if the model cannot be loaded.
+   * `GroqClient` (`clients/groq_client.py`): Sole cloud AI provider — `openai/gpt-oss-120b` chat completions (summaries; JSON-mode assignment reviews validated against `ReviewResult`) and `whisper-large-v3-turbo` transcriptions. `HTTP 429` fails fast with `AIRateLimitError` (no quota-wasting retries); transient `5xx`/network errors are retried with exponential backoff (1 s, 2 s, 4 s); invalid keys or models raise `AIConfigurationError`. Long transcripts are summarised in two passes so each request stays within the free tier's tokens-per-minute budget.
+   * `AudioExtractor` (`clients/audio_extractor.py`): Wraps `ffmpeg` (system binary or the one bundled by `imageio-ffmpeg`) to extract compressed mono speech audio in segments well below Whisper's 25 MB per-file limit.
+   * `RecordingClient` (`clients/recording_client.py`): Fetches Zoom share links (transcript track preferred, MP4 stream otherwise), direct transcript URLs and direct media URLs into the request's work directory, with size limits and actionable errors for passcode-protected or expired recordings.
+   * `GitHubClient`: Parses GitHub repository URLs and fetches a `RepositorySnapshot` (file tree + prioritised files) via the public GitHub REST API.
 4. **Data Persistence & Domain Models (`database/` & `models/`):**
    * `DatabaseManager`: Initializes SQLite tables and executes parameterized SQL queries safely.
    * **Domain Entities:** `AttendanceSession`, `AttendanceRecord`, `Poll`, `PollOption`, `Comment`, `AssignmentReview` (Note: student identity persistence across visits is handled client-side via `localStorage`, requiring no `users` table on the server).
+
+**Dependency Injection (composition root):** `main.create_app()` constructs every external client once — `VisionDetector`, `GroqClient`, `AudioExtractor`, `RecordingClient`, `GitHubClient`, `DatabaseManager` — and injects them through constructors: `VisionDetector` → `AttendanceService`; `GroqClient` + `AudioExtractor` + `RecordingClient` → `LectureSummaryService`; `GroqClient` + `GitHubClient` → `AssignmentReviewService`. Services never instantiate clients themselves, so the automated tests replace every client with a mock and run without network access. Configuration comes from `.env` (`GROQ_API_KEY`; optional `GROQ_TEXT_MODEL`, `GROQ_TRANSCRIPTION_MODEL`, `FFMPEG_PATH`, `PERSON_DETECTOR_MODEL_PATH`).
 
 ---
 
@@ -80,14 +105,14 @@ classDiagram
     class AIServicesRouter {
         -summary_service: LectureSummaryService
         -review_service: AssignmentReviewService
-        +summarize_lecture(url: str, video_file: UploadFile) dict
+        +summarize_lecture(url: str, file: UploadFile) dict
         +review_assignment(repo_url: str) dict
     }
 
     %% Services
     class AttendanceService {
         -db: DatabaseManager
-        -gemini_client: GeminiClient
+        -vision_detector: VisionDetector
         -active_token: str
         -token_expires_at: datetime
         +start_session() AttendanceSession
@@ -116,32 +141,60 @@ classDiagram
     }
 
     class LectureSummaryService {
-        -gemini_client: GeminiClient
-        +summarize_from_url(url: str) str
-        +summarize_from_video(temp_file_path: str, mime_type: str) str
+        -groq_client: GroqClient
+        -audio_extractor: AudioExtractor
+        -recording_client: RecordingClient
+        -temp_dir: str
+        +summarize_from_url(url: str) dict
+        +summarize_upload(file: BinaryIO, filename: str, content_type: str) dict
     }
 
     class AssignmentReviewService {
         -db: DatabaseManager
         -github_client: GitHubClient
-        -gemini_client: GeminiClient
+        -groq_client: GroqClient
+        -max_context_chars: int = 12000
         +evaluate_repository(repo_url: str) AssignmentReview
     }
 
     %% External Clients
-    class GeminiClient {
+    class VisionDetector {
+        -model_path: Path
+        -score_threshold: float
+        -nms_threshold: float
+        +ensure_model() Path
+        +warm_up() None
+        +detect(image: Image) list[list[int]]
+    }
+
+    class GroqClient {
         -api_key: str
-        -model_name: str
-        +count_people_in_image(image_bytes: bytes, mime_type: str) tuple[int, list[list[int]]]
-        +summarize_lecture_content(text_or_url: str) str
-        +summarize_video_file(file_path: str, mime_type: str) str
-        +compare_assignments(target_files: dict, peer_summaries: list[str]) dict
+        -text_model: str = openai/gpt-oss-120b
+        -transcription_model: str = whisper-large-v3-turbo
+        -reasoning_effort: str
+        +chat(messages: list[dict], json_mode: bool) str
+        +summarize_transcript(transcript: str) str
+        +transcribe_audio(file_path: str, mime_type: str) str
+        +compare_assignments(repository_context: str, peer_summaries: list[str]) dict
+    }
+
+    class AudioExtractor {
+        -segment_seconds: int
+        -bitrate: str
+        +ffmpeg_executable() str
+        +extract_audio_chunks(source: Path, output_dir: Path) list[Path]
+    }
+
+    class RecordingClient {
+        -max_media_bytes: int
+        +is_zoom_url(url: str) bool
+        +fetch(url: str, work_dir: Path) FetchedRecording
     }
 
     class GitHubClient {
         -base_url: str
         +parse_repo_url(url: str) tuple[str, str]
-        +fetch_repository_files(owner: str, repo: str) dict[str, str]
+        +fetch_repository(owner: str, repo: str) RepositorySnapshot
     }
 
     %% Database & Domain Entities
@@ -150,6 +203,7 @@ classDiagram
         +init_db() None
         +execute_query(query: str, params: tuple) list[dict]
         +execute_write(query: str, params: tuple) int
+        +execute_transaction(statements: list) list[int]
     }
 
     class AttendanceSession {
@@ -202,13 +256,15 @@ classDiagram
     AIServicesRouter --> AssignmentReviewService
 
     AttendanceService --> DatabaseManager
-    AttendanceService --> GeminiClient
+    AttendanceService --> VisionDetector
     PollService --> DatabaseManager
     FeedbackService --> DatabaseManager
-    LectureSummaryService --> GeminiClient
+    LectureSummaryService --> GroqClient
+    LectureSummaryService --> AudioExtractor
+    LectureSummaryService --> RecordingClient
     AssignmentReviewService --> DatabaseManager
     AssignmentReviewService --> GitHubClient
-    AssignmentReviewService --> GeminiClient
+    AssignmentReviewService --> GroqClient
 
     AttendanceSession "1" *-- "0..*" AttendanceRecord : contains
     Poll "1" *-- "2..4" PollOption : has
@@ -229,7 +285,7 @@ sequenceDiagram
     participant API as AttendanceRouter
     participant Svc as AttendanceService
     participant DB as DatabaseManager
-    participant AI as GeminiClient
+    participant VD as VisionDetector
 
     Lecturer->>UI: Click "Start Attendance Session"
     activate UI
@@ -276,10 +332,12 @@ sequenceDiagram
     activate API
     API->>Svc: count_students_in_photo(id, bytes, mime)
     activate Svc
-    Svc->>AI: count_people_in_image(bytes, mime)
-    activate AI
-    AI-->>Svc: (detected_count: 36, bounding_boxes)
-    deactivate AI
+    Svc->>Svc: Validate JPG/PNG, apply EXIF rotation, downscale to 2048 px
+    Svc->>VD: detect(image)
+    activate VD
+    VD->>VD: YOLOX-s via OpenCV DNN on local CPU (whole photo + tiles, NMS)
+    VD-->>Svc: bounding_boxes (36 people)
+    deactivate VD
     Svc->>Svc: Draw bounding boxes on preview image (Pillow)
     Svc->>DB: execute_write("UPDATE sessions SET photo_detected_count=36")
     activate DB
@@ -368,23 +426,46 @@ sequenceDiagram
     participant UI as WebFrontend
     participant API as AIServicesRouter
     participant SumSvc as LectureSummaryService
+    participant Rec as RecordingClient
+    participant FF as AudioExtractor
     participant RevSvc as AssignmentReviewService
     participant GH as GitHubClient
-    participant AI as GeminiClient
+    participant AI as GroqClient
     participant DB as DatabaseManager
 
-    User->>UI: Upload Video File / Paste Recording URL
+    User->>UI: Paste Zoom / recording URL or upload MP4, audio or .vtt
     activate UI
     UI->>API: POST /api/ai/summarize-lecture
     activate API
-    API->>SumSvc: summarize_from_video(temp_path, mime)
+    API->>SumSvc: summarize_from_url(url) or summarize_upload(file)
     activate SumSvc
-    SumSvc->>AI: summarize_video_file(temp_path, mime)
+    SumSvc->>SumSvc: Create per-request temporary work directory
+    opt Zoom share link or recording URL
+        SumSvc->>Rec: fetch(url, work_dir)
+        activate Rec
+        Rec-->>SumSvc: VTT transcript text or downloaded MP4
+        deactivate Rec
+    end
+    alt Transcript (.vtt / .srt / .txt or Zoom transcript track)
+        SumSvc->>SumSvc: parse_transcript() (strip timestamps, merge speakers)
+    else Video or audio recording
+        SumSvc->>FF: extract_audio_chunks(media, work_dir)
+        activate FF
+        FF-->>SumSvc: 16 kHz mono MP3 segments (20 min each)
+        deactivate FF
+        loop Each audio segment
+            SumSvc->>AI: transcribe_audio(segment) (whisper-large-v3-turbo)
+            activate AI
+            AI-->>SumSvc: transcript text
+            deactivate AI
+        end
+    end
+    SumSvc->>AI: summarize_transcript(transcript) (openai/gpt-oss-120b)
     activate AI
-    AI-->>SumSvc: structured_summary
+    AI-->>SumSvc: structured Markdown summary
     deactivate AI
-    SumSvc->>SumSvc: os.remove(temp_path) (Immediate deletion)
-    SumSvc-->>API: {summary}
+    SumSvc->>SumSvc: finally: delete work directory (zero media storage)
+    SumSvc-->>API: {summary, input_kind, transcript_chars}
     deactivate SumSvc
     API-->>UI: 200 OK (Display Summary)
     deactivate API
@@ -396,15 +477,16 @@ sequenceDiagram
     activate API
     API->>RevSvc: evaluate_repository(repo_url)
     activate RevSvc
-    RevSvc->>GH: fetch_repository_files(owner, repo)
+    RevSvc->>GH: fetch_repository(owner, repo)
     activate GH
-    GH-->>RevSvc: target_files
+    GH-->>RevSvc: RepositorySnapshot (tree + prioritised files)
     deactivate GH
+    RevSvc->>RevSvc: build_repository_context() (at most 12,000 chars)
     RevSvc->>DB: execute_query("SELECT summary_json FROM assignment_reviews")
     activate DB
     DB-->>RevSvc: peer_summaries
     deactivate DB
-    RevSvc->>AI: compare_assignments(target_files, peer_summaries)
+    RevSvc->>AI: compare_assignments(context, peer_summaries) (gpt-oss-120b, JSON mode)
     activate AI
     AI-->>RevSvc: review_dict
     deactivate AI
@@ -428,15 +510,16 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | **Backend & Frontend** | Python FastAPI + Static HTML/JS/CSS | Separate React SPA + Node.js server | Single deployable process, built-in OpenAPI docs, zero build-step complexity (`SRS §2.4`). |
 | **Database & User Identity** | Local SQLite (`sqlite3`) + Client `localStorage` | Server-side `users` table / JSON files | Built into Python, handles 50 concurrent requests safely (`NFR-05`), and keeps student one-time login stateless on the server (`SRS §2.4`). |
-| **Vision & AI** | Unified Google Gemini API (`gemini-3.8-flash`) + `Pillow` | Local YOLOv8 (`torch`) + separate LLM | Eliminates heavy PyTorch dependencies while handling bounding-box image head-counting, video summarization, and code review in one free-tier client (`SOW §6`). |
+| **Computer Vision** | Local `YOLOX-s` ONNX via OpenCV DNN (`VisionDetector`) + `Pillow` | Cloud Gemini Vision; OpenCV Haar/HOG cascades; YOLOv8 via `ultralytics`/`torch`; `onnxruntime` | Runs on the CPU with zero API tokens and no free-tier daily cap; detected 45/46 students on the dense benchmark photo (Haar/HOG: 8/46). Avoids PyTorch and AGPL-licensed weights; `onnxruntime` has no Python 3.15 wheel, while OpenCV DNN executes the same ONNX graph (`SOW §6`). |
+| **Language & Speech AI** | Groq API (`GroqClient`): `openai/gpt-oss-120b` + `whisper-large-v3-turbo` | Google Gemini API (`gemini-2.5-flash` / `gemini-3.8-flash`); `llama-3.3-70b-versatile` on Groq | Gemini's free tier was limited to ~20 requests/day and returned transient `HTTP 503` overloads during testing; `llama-3.3-70b-versatile` is deprecated for the project's key. Groq's free tier serves both summarization/review and speech-to-text through one OpenAI-compatible REST API (`SOW §6`). |
 | **Demo Hosting** | Localhost + `cloudflared` | Free-tier cloud PaaS (Render) | Free (`$0`), avoids 512MB RAM limits and 40-second cold-start delays during live classroom presentation. |
 
 ### 6.2 Traceability Matrix (SRS & Use Cases → Components)
 | SRS Requirement | Use Case | Responsible Classes |
 | :--- | :--- | :--- |
 | `REQ-01` – `REQ-07` | `UC-01`, `UC-02` | `StudentUI` (`localStorage`), `AttendanceRouter`, `AttendanceService`, `DatabaseManager` |
-| `REQ-08` – `REQ-11` | `UC-03` | `AttendanceRouter`, `AttendanceService`, `GeminiClient`, `DatabaseManager` |
+| `REQ-08` – `REQ-11` | `UC-03` | `AttendanceRouter`, `AttendanceService`, `VisionDetector`, `DatabaseManager` |
 | `REQ-12` – `REQ-14` | `UC-05` | `StudentUI` (`localStorage`), `EngagementRouter`, `FeedbackService`, `DatabaseManager` |
 | `REQ-15` – `REQ-17` | `UC-04` | `StudentUI` (`localStorage`), `EngagementRouter`, `PollService`, `DatabaseManager` |
-| `REQ-18` – `REQ-20` | `UC-06` | `AIServicesRouter`, `LectureSummaryService`, `GeminiClient` |
-| `REQ-21` – `REQ-24` | `UC-07` | `StudentUI` (`localStorage`), `AIServicesRouter`, `AssignmentReviewService`, `GitHubClient`, `GeminiClient`, `DatabaseManager` |
+| `REQ-18` – `REQ-20` | `UC-06` | `AIServicesRouter`, `LectureSummaryService`, `RecordingClient`, `AudioExtractor`, `GroqClient` |
+| `REQ-21` – `REQ-24` | `UC-07` | `StudentUI` (`localStorage`), `AIServicesRouter`, `AssignmentReviewService`, `GitHubClient`, `GroqClient`, `DatabaseManager` |

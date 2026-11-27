@@ -5,32 +5,36 @@ from __future__ import annotations
 import io
 
 from fastapi.testclient import TestClient
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image
 
-FACE_CENTERS = ((150, 230), (450, 230), (750, 230))  # in a 900x500 image
-FACES_IMAGE_SIZE = (900, 500)
+SAMPLE_SUMMARY = (
+    "## Main Topics\n- UML sequence diagrams\n## Key Takeaways\n- Keep it simple\n"
+    "## Follow-up Tasks\n- Read chapter 4"
+)
+LONG_TRANSCRIPT = (
+    "Today we discuss sequence diagrams and how objects exchange messages over time. "
+    "We model the attendance check-in flow, the lifelines of the router, the service and the database, "
+    "and we close with the homework: draw a sequence diagram for the poll voting use case. "
+)  # > 200 characters: long enough to be summarised
 
+ZOOM_VTT = """WEBVTT
 
-def make_faces_image_bytes(fmt: str = "JPEG") -> bytes:
-    """Synthetic 'classroom' with 3 simple drawn faces that OpenCV's Haar cascade detects.
+1
+00:00:01.000 --> 00:00:04.500
+Dvir Keren Zvi: Good morning everyone, today we talk about sequence diagrams.
 
-    Lets the local-fallback tests run the *real* OpenCV detector deterministically
-    without shipping a photo of real people in the repository.
-    """
-    image = Image.new("RGB", FACES_IMAGE_SIZE, (235, 235, 240))
-    draw = ImageDraw.Draw(image)
-    s = 160  # face size in pixels
-    for cx, cy in FACE_CENTERS:
-        draw.ellipse((cx - 0.62 * s, cy - 0.85 * s, cx + 0.62 * s, cy + 0.55 * s), fill=(60, 40, 30))  # hair
-        draw.ellipse((cx - 0.5 * s, cy - 0.65 * s, cx + 0.5 * s, cy + 0.7 * s), fill=(225, 190, 160))  # face
-        for ex in (-0.22, 0.22):
-            draw.rectangle((cx + (ex - 0.13) * s, cy - 0.27 * s, cx + (ex + 0.13) * s, cy - 0.21 * s), fill=(70, 50, 40))
-            draw.ellipse((cx + (ex - 0.1) * s, cy - 0.14 * s, cx + (ex + 0.1) * s, cy - 0.03 * s), fill=(40, 30, 30))
-        draw.polygon([(cx, cy - 0.05 * s), (cx - 0.07 * s, cy + 0.22 * s), (cx + 0.07 * s, cy + 0.22 * s)], fill=(200, 160, 130))
-        draw.rectangle((cx - 0.18 * s, cy + 0.36 * s, cx + 0.18 * s, cy + 0.42 * s), fill=(150, 70, 70))  # mouth
-    buffer = io.BytesIO()
-    image.filter(ImageFilter.GaussianBlur(2)).save(buffer, format=fmt)
-    return buffer.getvalue()
+2
+00:00:04.500 --> 00:00:09.000
+Dvir Keren Zvi: A lifeline represents one participant in the interaction.
+
+3
+00:00:09.000 --> 00:00:12.000
+Noa Levi: Can a lifeline be an external system?
+
+4
+00:00:12.000 --> 00:00:16.000
+Dvir Keren Zvi: Yes. Homework: draw the poll voting sequence diagram for next week.
+"""
 
 
 def make_review(**overrides) -> dict:

@@ -1,15 +1,16 @@
 """Public GitHub REST API wrapper (ARCHITECTURE.md §2.3 — GitHubClient).
 
-Parses repository URLs and retrieves the relevant files (README / docs,
-dependency manifests and source code) for LLM review (REQ-22).  Only
-documentation and source files are fetched, within size limits, to respect
-unauthenticated API rate limits (TESTING_STRATEGY.md §4).
+Parses repository URLs and retrieves a ``RepositorySnapshot`` for LLM review
+(REQ-22): the repository's file tree plus the most informative files — README,
+``docs/``, entry points, dependency manifests, then other source files — within
+size limits that respect the unauthenticated API rate limit (TESTING_STRATEGY.md §4).
 """
 
 from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import quote
 
@@ -37,16 +38,54 @@ SOURCE_EXTENSIONS = {
 DOC_EXTENSIONS = {".md", ".rst", ".txt"}
 MANIFEST_FILES = {
     "requirements.txt", "pyproject.toml", "setup.py", "package.json", "pom.xml", "build.gradle",
-    "cargo.toml", "go.mod", "makefile", "dockerfile", "cmakelists.txt", ".gitignore",
+    "cargo.toml", "go.mod", "makefile", "dockerfile", "cmakelists.txt",
+}
+ENTRY_POINT_FILES = {
+    "main.py", "app.py", "manage.py", "run.py", "server.py", "__main__.py", "wsgi.py", "asgi.py",
+    "index.js", "main.js", "app.js", "server.js", "index.ts", "main.ts", "app.ts", "index.html",
+    "main.go", "main.rs", "lib.rs", "main.java", "app.java", "application.java", "program.cs",
+    "main.c", "main.cpp", "main.kt",
 }
 EXCLUDED_DIRS = {
     "node_modules", "venv", ".venv", "env", "dist", "build", ".git", "__pycache__", "vendor",
     "target", ".idea", ".vscode", "bin", "obj", "out", "coverage", ".next",
 }
 
-MAX_FILES = 40
+MAX_FILES = 25
 MAX_FILE_BYTES = 60_000
-MAX_TOTAL_CHARS = 250_000
+MAX_TOTAL_CHARS = 80_000  # raw download budget; the review context itself is capped at ~12k chars
+
+
+@dataclass
+class RepositorySnapshot:
+    """A repository's file tree and the contents of its most relevant files."""
+
+    owner: str
+    repo: str
+    paths: list[str] = field(default_factory=list)       # every reviewable blob path (directory tree)
+    files: dict[str, str] = field(default_factory=dict)  # path -> content, in priority order
+
+
+def file_priority(path: str) -> Optional[int]:
+    """Lower = more important for the review; ``None`` = not useful (binary, generated...)."""
+    parts = path.split("/")
+    name = parts[-1].lower()
+    extension = os.path.splitext(name)[1]
+    if name.endswith((".min.js", ".min.css", ".lock")) or name == "package-lock.json":
+        return None
+    if name.startswith("readme"):
+        return 0 if len(parts) == 1 else 1
+    if parts[0].lower() == "docs" and extension in DOC_EXTENSIONS:
+        return 2
+    if name in ENTRY_POINT_FILES:
+        return 3
+    if name in MANIFEST_FILES:
+        return 4
+    if extension in DOC_EXTENSIONS:
+        return 5
+    if extension in SOURCE_EXTENSIONS:
+        return 6
+    return None
 
 
 class GitHubClient:
@@ -82,8 +121,8 @@ class GitHubClient:
         return f"https://github.com/{owner.lower()}/{repo.lower()}"
 
     # ------------------------------------------------------------ fetching
-    def fetch_repository_files(self, owner: str, repo: str) -> dict[str, str]:
-        """Fetch README/docs, manifests and source files: ``{path: content}``."""
+    def fetch_repository(self, owner: str, repo: str) -> RepositorySnapshot:
+        """Fetch the file tree and the most relevant files of a public repository."""
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "classroom-assistant"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -95,29 +134,26 @@ class GitHubClient:
                 tree = self._get_json(
                     http, f"{self.base_url}/repos/{owner}/{repo}/git/trees/{quote(branch, safe='')}?recursive=1"
                 )
-                paths = self._select_paths(tree.get("tree", []))
-                if not paths:
-                    raise InvalidInputError(
-                        "No README or source code files were found in this repository."
-                    )
+                paths = self._reviewable_paths(tree.get("tree", []))
+                selected = self._select_paths(tree.get("tree", []))
+                if not selected:
+                    raise InvalidInputError("No README or source code files were found in this repository.")
 
                 files: dict[str, str] = {}
                 total_chars = 0
-                for path in paths:
+                for path in selected:
+                    if total_chars >= MAX_TOTAL_CHARS:
+                        break
                     raw_url = f"{self.raw_base_url}/{owner}/{repo}/{quote(branch, safe='')}/{quote(path)}"
                     response = http.get(raw_url)
-                    if response.status_code != 200:
+                    if response.status_code != 200 or not response.text:
                         continue
-                    content = response.text
-                    if total_chars + len(content) > MAX_TOTAL_CHARS:
-                        content = content[: max(MAX_TOTAL_CHARS - total_chars, 0)]
-                    if not content:
-                        break
+                    content = response.text[: MAX_TOTAL_CHARS - total_chars]
                     files[path] = content
                     total_chars += len(content)
                 if not files:
                     raise ExternalServiceError("Repository files could not be downloaded from GitHub.")
-                return files
+                return RepositorySnapshot(owner=owner, repo=repo, paths=paths, files=files)
         except httpx.HTTPError as exc:
             raise ExternalServiceError(f"Could not reach GitHub: {exc}") from exc
 
@@ -138,31 +174,28 @@ class GitHubClient:
         raise ExternalServiceError(f"GitHub API returned HTTP {response.status_code}.")
 
     @staticmethod
+    def _reviewable_paths(tree: list[dict]) -> list[str]:
+        """All blob paths outside dependency/build directories (used as the directory tree)."""
+        return sorted(
+            entry["path"]
+            for entry in tree
+            if entry.get("type") == "blob"
+            and not any(part.lower() in EXCLUDED_DIRS for part in entry.get("path", "").split("/")[:-1])
+        )
+
+    @staticmethod
     def _select_paths(tree: list[dict]) -> list[str]:
-        """Pick relevant files, README/docs first, then manifests, then source code."""
+        """Most informative files first: README, docs/, entry points, manifests, other docs, source."""
         candidates: list[tuple[int, int, str]] = []
         for entry in tree:
             if entry.get("type") != "blob":
                 continue
             path: str = entry.get("path", "")
-            size = int(entry.get("size") or 0)
             parts = path.split("/")
-            if any(part.lower() in EXCLUDED_DIRS for part in parts[:-1]) or size > MAX_FILE_BYTES:
+            if any(part.lower() in EXCLUDED_DIRS for part in parts[:-1]) or int(entry.get("size") or 0) > MAX_FILE_BYTES:
                 continue
-            name = parts[-1].lower()
-            ext = os.path.splitext(name)[1]
-            if name.endswith((".min.js", ".min.css", ".lock")) or name == "package-lock.json":
-                continue
-            if name.startswith("readme"):
-                priority = 0
-            elif name in MANIFEST_FILES:
-                priority = 2
-            elif ext in DOC_EXTENSIONS:
-                priority = 1
-            elif ext in SOURCE_EXTENSIONS:
-                priority = 3
-            else:
-                continue
-            candidates.append((priority, len(parts), path))
+            priority = file_priority(path)
+            if priority is not None:
+                candidates.append((priority, len(parts), path))
         candidates.sort()
         return [path for _, _, path in candidates[:MAX_FILES]]

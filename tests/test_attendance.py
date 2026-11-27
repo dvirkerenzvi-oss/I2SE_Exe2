@@ -1,6 +1,6 @@
 """Module 1 — Attendance tracking, dynamic QR and photo verification (TC-01 – TC-07).
 
-Target classes: AttendanceRouter, AttendanceService, GeminiClient (mocked), DatabaseManager.
+Target classes: AttendanceRouter, AttendanceService, VisionDetector (mocked ONNX/YOLOX-s), DatabaseManager.
 """
 
 from __future__ import annotations
@@ -12,18 +12,20 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from PIL import Image
 
-from clients.gemini_client import GeminiClient
+from clients.vision_detector import DEFAULT_PERSON_MODEL_PATH, VisionDetector
 from database.db_manager import DatabaseManager
 from helpers import check_in, make_image_bytes, start_session
-from models.exceptions import ExpiredTokenError, SessionClosedError
+from models.exceptions import ExpiredTokenError, SessionClosedError, VisionUnavailableError
 from services.attendance_service import TOKEN_TTL_SECONDS, AttendanceService
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+REAL_HTTP_HANDLER = httpx.HTTPTransport.handle_request  # captured before the no-network fixture runs
 
 
 def _records_in_db(db, session_id: int) -> list[dict]:
@@ -89,7 +91,7 @@ def test_tc03_reject_expired_qr_token_after_60_seconds(clock):
     """REQ-02 / REQ-04 (Unit): a token older than 60 s is rejected; the refreshed one works."""
     db = DatabaseManager(":memory:")
     db.init_db()
-    service = AttendanceService(db, MagicMock(spec=GeminiClient), clock=clock)
+    service = AttendanceService(db, MagicMock(spec=VisionDetector), clock=clock)
     try:
         session = service.start_session()
         token = service.generate_qr_token(session.id)["token"]
@@ -183,7 +185,7 @@ def test_tc05_reopen_blocked_while_another_session_is_active(client):
 def test_tc05_service_raises_session_closed(clock):
     db = DatabaseManager(":memory:")
     db.init_db()
-    service = AttendanceService(db, MagicMock(spec=GeminiClient), clock=clock)
+    service = AttendanceService(db, MagicMock(spec=VisionDetector), clock=clock)
     try:
         session = service.start_session()
         token = service.active_token
@@ -200,20 +202,20 @@ def _register_students(client, token: str, count: int) -> None:
         assert check_in(client, token, f"student{i:02d}@ariel.ac.il", f"Student {i}").status_code == 200
 
 
-def test_tc06_photo_headcount_comparison_and_bounding_box_preview(client, db, gemini_mock):
-    """REQ-08 / REQ-09 / NFR-02 / NFR-03 (mocked Gemini Vision).
+def test_tc06_photo_headcount_comparison_and_bounding_box_preview(client, db, vision_mock):
+    """REQ-08 / REQ-09 / NFR-02 / NFR-03 (local YOLOX-s detector, inference mocked).
 
-    36 students are registered; the (mocked) model detects 37 of the 38 visible
-    students — within the 34–38 acceptance band.  The live-API accuracy run is the
-    opt-in ``test_tc06_live_reference_photo`` below.
+    36 students are registered; the detector finds 37 of the 38 visible students —
+    within the 34–38 (≥ 90 %) acceptance band.  The real-model accuracy run is the
+    opt-in ``test_tc06_live_reference_photo`` below.  No cloud API is involved.
     """
     session = start_session(client)
     _register_students(client, session["token"], 36)
     client.post(f"/api/attendance/{session['session_id']}/stop")
 
-    # 37 boxes laid out on a grid, Gemini format: [ymin, xmin, ymax, xmax] on a 0-1000 scale
+    # 37 boxes laid out on a grid: [ymin, xmin, ymax, xmax] on a 0-1000 scale
     boxes = [[100 + (i // 10) * 200, 50 + (i % 10) * 90, 250 + (i // 10) * 200, 120 + (i % 10) * 90] for i in range(37)]
-    gemini_mock.count_people_in_image.return_value = (37, boxes)
+    vision_mock.detect.return_value = boxes
     image_bytes = make_image_bytes(1000, 1000, "JPEG")
 
     started = time.perf_counter()
@@ -229,7 +231,9 @@ def test_tc06_photo_headcount_comparison_and_bounding_box_preview(client, db, ge
     assert 34 <= body["photo_count"] <= 38  # NFR-03 acceptance band
     assert body["qr_count"] == 36
     assert body["discrepancy"] == 36 - 37
-    assert gemini_mock.count_people_in_image.call_args.args[1] == "image/jpeg"
+    assert body["detection_method"] == "yolox-s"
+    analysed = vision_mock.detect.call_args.args[0]
+    assert isinstance(analysed, Image.Image) and analysed.size == (1000, 1000) and analysed.mode == "RGB"
 
     annotated = Image.open(io.BytesIO(base64.b64decode(body["annotated_image_base64"])))
     assert annotated.size == (1000, 1000)
@@ -240,50 +244,79 @@ def test_tc06_photo_headcount_comparison_and_bounding_box_preview(client, db, ge
     assert stored[0]["photo_detected_count"] == 37
 
 
-def test_tc06_additional_photo_recalculates_count(client, gemini_mock):
+def test_tc06_additional_photo_recalculates_count(client, vision_mock):
     """UC-03 3a: uploading another photo recalculates the head count."""
     session = start_session(client)
     client.post(f"/api/attendance/{session['session_id']}/stop")
     url = f"/api/attendance/{session['session_id']}/verify-photo"
-    gemini_mock.count_people_in_image.return_value = (30, [])
+    vision_mock.detect.return_value = [[0, 0, 10, 10]] * 30
     assert client.post(url, files={"file": ("a.png", make_image_bytes(), "image/png")}).json()["photo_count"] == 30
-    gemini_mock.count_people_in_image.return_value = (35, [])
+    vision_mock.detect.return_value = [[0, 0, 10, 10]] * 35
     assert client.post(url, files={"file": ("b.png", make_image_bytes(), "image/png")}).json()["photo_count"] == 35
+
+
+def test_tc06_large_phone_photo_is_rotated_and_downscaled_before_detection(client, vision_mock):
+    """EXIF orientation is honoured and photos are capped at 2048 px before local inference (NFR-02)."""
+    session = start_session(client)
+    image = Image.new("RGB", (4000, 3000), (200, 200, 200))
+    exif = image.getexif()
+    exif[0x0112] = 6  # "rotate 90° CW" orientation tag, as written by phone cameras
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", exif=exif)
+    response = client.post(
+        f"/api/attendance/{session['session_id']}/verify-photo", files={"file": ("phone.jpg", buffer.getvalue(), "image/jpeg")}
+    )
+    assert response.status_code == 200
+    assert vision_mock.detect.call_args.args[0].size == (1536, 2048)  # portrait after rotation, longest side 2048
+
+
+def test_tc06_unavailable_vision_model_returns_clear_503(client, vision_mock):
+    session = start_session(client)
+    vision_mock.detect.side_effect = VisionUnavailableError("The local person-detection model is unavailable: offline")
+    response = client.post(
+        f"/api/attendance/{session['session_id']}/verify-photo", files={"file": ("a.png", make_image_bytes(), "image/png")}
+    )
+    assert response.status_code == 503
+    assert "person-detection model is unavailable" in response.json()["detail"]
 
 
 @pytest.mark.parametrize(
     "filename,content,mime",
     [("notes.txt", b"not an image", "text/plain"), ("fake.png", b"definitely not a png", "image/png")],
 )
-def test_tc06_rejects_unsupported_photo_format(client, gemini_mock, filename, content, mime):
-    """UC-03 1a: non-image uploads are rejected before Gemini is called."""
+def test_tc06_rejects_unsupported_photo_format(client, vision_mock, filename, content, mime):
+    """UC-03 1a: non-image uploads are rejected before the detector runs."""
     session = start_session(client)
     response = client.post(
         f"/api/attendance/{session['session_id']}/verify-photo", files={"file": (filename, content, mime)}
     )
     assert response.status_code == 415
     assert "JPG or PNG" in response.json()["detail"]
-    gemini_mock.count_people_in_image.assert_not_called()
+    vision_mock.detect.assert_not_called()
 
 
 @pytest.mark.live
 @pytest.mark.skipif(
-    not (os.getenv("RUN_LIVE_TESTS") == "1" and os.getenv("GEMINI_API_KEY") and os.getenv("CLASSROOM_PHOTO_PATH")),
-    reason="Live acceptance: set RUN_LIVE_TESTS=1, GEMINI_API_KEY and CLASSROOM_PHOTO_PATH (38-student reference photo)",
+    not (os.getenv("RUN_LIVE_TESTS") == "1" and os.getenv("CLASSROOM_PHOTO_PATH")),
+    reason="Live acceptance: set RUN_LIVE_TESTS=1 and CLASSROOM_PHOTO_PATH "
+           "(+ CLASSROOM_PHOTO_STUDENTS, default 46 visible students)",
 )
-def test_tc06_live_reference_photo():
-    """TC-06 acceptance against the real Gemini API with the official reference photo."""
+def test_tc06_live_reference_photo(monkeypatch):
+    """TC-06 acceptance with the real local YOLOX-s model on the classroom benchmark photo (≥ 90 %)."""
+    visible = int(os.getenv("CLASSROOM_PHOTO_STUDENTS", "46"))  # manually counted students in the photo
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", REAL_HTTP_HANDLER)  # may download the model once
     db = DatabaseManager(":memory:")
     db.init_db()
-    service = AttendanceService(db, GeminiClient())
+    service = AttendanceService(db, VisionDetector(model_path=str(DEFAULT_PERSON_MODEL_PATH)))
     try:
         session = service.start_session()
         service.stop_session(session.id)
         image_bytes = Path(os.environ["CLASSROOM_PHOTO_PATH"]).read_bytes()
         started = time.perf_counter()
         result = service.count_students_in_photo(session.id, image_bytes, "image/jpeg")
-        assert time.perf_counter() - started < 10
-        assert 34 <= result["photo_count"] <= 38
+        assert time.perf_counter() - started < 10  # NFR-02
+        accuracy = 1 - abs(result["photo_count"] - visible) / visible  # misses and false positives both count
+        assert accuracy >= 0.90, f"{result['photo_count']}/{visible} detected ({accuracy:.1%})"  # NFR-03
     finally:
         db.close()
 

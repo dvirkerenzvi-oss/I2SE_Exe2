@@ -16,6 +16,9 @@ __pycache__/
 venv/
 .venv/
 
+# Downloaded ONNX person-detection model (fetched on first use, SHA-256 verified)
+.cache/
+
 # Temporary lecture uploads (never persisted)
 tmp_uploads/
 

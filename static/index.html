@@ -157,17 +157,17 @@
       <div class="grid-2">
         <div class="card">
           <div class="card-head"><h2>Summarize a lecture recording</h2></div>
-          <p class="card-sub">Paste a recording link or upload a video. Uploaded files are processed temporarily and deleted immediately afterwards.</p>
+          <p class="card-sub">Paste a Zoom share link or recording/transcript URL, or upload a recording or transcript. Uploaded files are processed temporarily and deleted immediately afterwards.</p>
           <form id="summary-form" class="form" novalidate>
             <div class="field">
               <label for="summary-url">Recording URL</label>
-              <input id="summary-url" type="url" placeholder="https://www.youtube.com/watch?v=… or a transcript link">
+              <input id="summary-url" type="url" placeholder="https://…zoom.us/rec/share/… or a .vtt / .mp4 link">
             </div>
             <div class="divider">or</div>
             <div class="field">
-              <label for="summary-file">Lecture video file</label>
-              <input id="summary-file" type="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,audio/*">
-              <span class="hint">MP4 / WebM (audio files also supported).</span>
+              <label for="summary-file">Recording or transcript file</label>
+              <input id="summary-file" type="file" accept="video/*,audio/*,.mp4,.webm,.mov,.mkv,.mp3,.wav,.m4a,.vtt,.srt,.txt">
+              <span class="hint">Video (MP4/WebM/MOV), audio (MP3/WAV/M4A) or transcript (.vtt / .srt / .txt).</span>
             </div>
             <div id="summary-banner" class="banner" hidden></div>
             <button id="btn-summarize" class="btn" type="submit">Summarize lecture</button>

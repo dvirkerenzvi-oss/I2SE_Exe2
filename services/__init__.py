@@ -1,7 +1,7 @@
-from services.assignment_review_service import AssignmentReviewService
+from services.assignment_service import AssignmentReviewService
 from services.attendance_service import AttendanceService
 from services.feedback_service import FeedbackService
-from services.lecture_summary_service import LectureSummaryService
+from services.lecture_service import LectureSummaryService
 from services.poll_service import PollService
 
 __all__ = [

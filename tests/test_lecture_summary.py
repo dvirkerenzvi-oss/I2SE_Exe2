@@ -1,200 +1,261 @@
 """Module 4 — Lecture recording summary (TC-12, TC-13).
 
-Target classes: AIServicesRouter, LectureSummaryService, GeminiClient.
+Target classes: AIServicesRouter, LectureSummaryService, GroqClient (gpt-oss-120b + Whisper),
+AudioExtractor (ffmpeg), RecordingClient (Zoom / URLs), transcript parser.
 """
 
 from __future__ import annotations
 
+import json
 import os
-from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
-from google.genai import errors as genai_errors
 
-from clients.gemini_client import GeminiClient
+from clients.groq_client import GroqClient
+from clients.recording_client import FetchedRecording, RecordingClient
+from helpers import LONG_TRANSCRIPT, SAMPLE_SUMMARY, ZOOM_VTT
 from main import create_app
-from models.exceptions import AIRateLimitError
-from services.lecture_summary_service import LectureSummaryService
+from models.exceptions import AIRateLimitError, ContentUnavailableError, UnsupportedMediaError
 
 FAKE_MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4096
-SUMMARY_SECTIONS = ("## Main Topics", "## Key Takeaways", "## Follow-up Tasks")
+URL = "/api/ai/summarize-lecture"
 
 
-def _quota_error() -> genai_errors.ClientError:
-    return genai_errors.ClientError(
-        429, {"error": {"code": 429, "message": "Resource has been exhausted", "status": "RESOURCE_EXHAUSTED"}}
-    )
-
-
-def _real_gemini_with_fake_sdk() -> tuple[GeminiClient, MagicMock]:
-    """A real GeminiClient whose underlying google-genai SDK client is a mock."""
-    gemini = GeminiClient(api_key="test-key")
-    sdk = MagicMock()
-    gemini._client = sdk
-    return gemini, sdk
-
-
-@pytest.fixture
-def real_gemini_client(upload_dir, clock):
-    """App wired with a real GeminiClient (fake SDK underneath) for end-to-end error mapping."""
-    gemini, sdk = _real_gemini_with_fake_sdk()
-    application = create_app(db_path=":memory:", gemini_client=gemini, github_client=MagicMock(),
-                             temp_dir=upload_dir, clock=clock)
-    with TestClient(application) as test_client:
-        yield test_client, sdk
-    application.state.db.close()
+def upload(client, filename: str, content: bytes, mime: str, field: str = "file"):
+    return client.post(URL, files={field: (filename, content, mime)})
 
 
 # ------------------------------------------------------------------- TC-12
-def test_tc12_summarize_uploaded_mp4_and_delete_temp_file(client, gemini_mock, upload_dir):
-    """REQ-18 / REQ-19 / UC-06: structured summary returned; temp file removed (os.remove in finally)."""
-    observed = {}
+def test_tc12_mp4_upload_is_transcribed_summarized_and_deleted(client, groq_mock, audio_mock, upload_dir):
+    """REQ-18 / REQ-19 / UC-06: mp4 → ffmpeg mono audio → Whisper per segment → gpt-oss summary → temp files removed."""
+    seen = {}
+    original_extract = audio_mock.extract_audio_chunks.side_effect
 
-    def fake_summarize(path: str, mime_type: str) -> str:
-        observed["path"] = path
-        observed["mime"] = mime_type
-        observed["exists_during_processing"] = os.path.exists(path)
-        with open(path, "rb") as handle:
-            observed["content"] = handle.read()
-        return "\n".join(f"{section}\n- item" for section in SUMMARY_SECTIONS)
+    def extract(source: Path, output_dir: Path):
+        seen["source"] = source
+        seen["bytes"] = source.read_bytes()
+        seen["work_dir"] = source.parent
+        return original_extract(source, output_dir)
 
-    gemini_mock.summarize_video_file.side_effect = fake_summarize
-    response = client.post("/api/ai/summarize-lecture", files={"video_file": ("lecture.mp4", FAKE_MP4, "video/mp4")})
+    audio_mock.extract_audio_chunks.side_effect = extract
+
+    response = upload(client, "lecture.mp4", FAKE_MP4, "video/mp4")
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["source"] == "video"
-    assert all(section in body["summary"] for section in SUMMARY_SECTIONS)
-    assert observed["exists_during_processing"] and observed["content"] == FAKE_MP4
-    assert observed["mime"] == "video/mp4"
-    assert os.path.dirname(observed["path"]) == upload_dir
-    assert not os.path.exists(observed["path"])  # deleted immediately after the response
+    assert body == {
+        "source": "upload",
+        "input_kind": "audio",
+        "transcript_chars": body["transcript_chars"],
+        "summary": SAMPLE_SUMMARY,
+    }
+    assert seen["bytes"] == FAKE_MP4 and seen["source"].suffix == ".mp4"
+    assert Path(seen["work_dir"]).parent == Path(upload_dir)  # temp work dir inside the upload dir
+    # Whisper was called once per audio segment, in order, with MP3 audio
+    assert [Path(c.args[0]).name for c in groq_mock.transcribe_audio.call_args_list] == ["audio_000.mp3", "audio_001.mp3"]
+    assert all(c.args[1] == "audio/mpeg" for c in groq_mock.transcribe_audio.call_args_list)
+    transcript = groq_mock.summarize_transcript.call_args.args[0]
+    assert transcript.index("[audio_000.mp3]") < transcript.index("[audio_001.mp3]")
+    assert not Path(seen["work_dir"]).exists()
     assert os.listdir(upload_dir) == []
 
 
-def test_tc12_webm_upload_supported(client, gemini_mock, upload_dir):
-    response = client.post("/api/ai/summarize-lecture", files={"video_file": ("talk.webm", b"\x1aE\xdf\xa3" * 64, "video/webm")})
+@pytest.mark.parametrize("filename,mime", [("talk.webm", "video/webm"), ("talk.mp3", "audio/mpeg"), ("talk.m4a", "audio/mp4")])
+def test_tc12_other_video_and_audio_formats(client, audio_mock, filename, mime, upload_dir):
+    assert upload(client, filename, b"\x1aE\xdf\xa3" * 64, mime).status_code == 200
+    assert audio_mock.extract_audio_chunks.call_args.args[0].suffix == Path(filename).suffix
+    assert os.listdir(upload_dir) == []
+
+
+def test_tc12_legacy_video_file_field_is_accepted(client, upload_dir):
+    assert upload(client, "lecture.mp4", FAKE_MP4, "video/mp4", field="video_file").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "failure,status",
+    [(AIRateLimitError(), 429), (RuntimeError("unexpected crash"), 500)],
+    ids=["whisper-429", "unexpected-error"],
+)
+def test_tc12_temp_files_deleted_when_transcription_fails(app, groq_mock, upload_dir, failure, status):
+    groq_mock.transcribe_audio.side_effect = failure
+    with TestClient(app, raise_server_exceptions=False) as lenient:
+        response = upload(lenient, "lecture.mp4", FAKE_MP4, "video/mp4")
+    assert response.status_code == status
+    assert os.listdir(upload_dir) == []
+
+
+def test_tc12_temp_files_deleted_when_audio_extraction_fails(client, audio_mock, groq_mock, upload_dir):
+    audio_mock.extract_audio_chunks.side_effect = UnsupportedMediaError("The uploaded recording has no audio track to transcribe.")
+    response = upload(client, "screen.mp4", FAKE_MP4, "video/mp4")
+    assert response.status_code == 415 and "no audio track" in response.json()["detail"]
+    groq_mock.transcribe_audio.assert_not_called()
+    assert os.listdir(upload_dir) == []
+
+
+@pytest.mark.parametrize("filename", ["zoom_transcript.vtt", "lecture.srt", "notes.txt"])
+def test_tc12_transcript_upload_skips_speech_to_text(client, groq_mock, audio_mock, filename):
+    content = ZOOM_VTT if filename.endswith(".vtt") else (
+        "1\n00:00:01,000 --> 00:00:05,000\n" + LONG_TRANSCRIPT if filename.endswith(".srt") else LONG_TRANSCRIPT
+    )
+    response = upload(client, filename, content.encode("utf-8"), "text/plain")
     assert response.status_code == 200
-    assert gemini_mock.summarize_video_file.call_args.args[1] == "video/webm"
-    assert os.listdir(upload_dir) == []
+    assert response.json()["input_kind"] == "transcript"
+    audio_mock.extract_audio_chunks.assert_not_called()
+    groq_mock.transcribe_audio.assert_not_called()
+    sent = groq_mock.summarize_transcript.call_args.args[0]
+    assert "-->" not in sent and "WEBVTT" not in sent
 
 
-def test_tc12_temp_file_deleted_even_when_gemini_fails(client, gemini_mock, upload_dir):
-    gemini_mock.summarize_video_file.side_effect = RuntimeError("unexpected SDK failure")
-    with TestClient(client.app, raise_server_exceptions=False) as lenient:
-        response = lenient.post("/api/ai/summarize-lecture", files={"video_file": ("lecture.mp4", FAKE_MP4, "video/mp4")})
-    assert response.status_code == 500
-    assert response.json()["detail"] == "An unexpected server error occurred."
-    assert os.listdir(upload_dir) == []
-
-
-def test_tc12_service_finally_block_removes_file(tmp_path):
-    """Unit: summarize_from_video deletes the file in its finally block, on success and on error."""
-    gemini = MagicMock(spec=GeminiClient)
-    service = LectureSummaryService(gemini, temp_dir=str(tmp_path))
-    ok_file, failing_file = tmp_path / "ok.mp4", tmp_path / "fail.mp4"
-    ok_file.write_bytes(FAKE_MP4)
-    failing_file.write_bytes(FAKE_MP4)
-
-    gemini.summarize_video_file.return_value = "## Main Topics\n- x"
-    assert service.summarize_from_video(str(ok_file), "video/mp4").startswith("## Main Topics")
-    assert not ok_file.exists()
-
-    gemini.summarize_video_file.side_effect = AIRateLimitError()
-    with pytest.raises(AIRateLimitError):
-        service.summarize_from_video(str(failing_file), "video/mp4")
-    assert not failing_file.exists()
-
-
-def test_tc12_gemini_client_uploads_summarizes_and_deletes_remote_file(tmp_path):
-    """GeminiClient: video goes through the Files API and is deleted from Gemini afterwards."""
-    gemini, sdk = _real_gemini_with_fake_sdk()
-    video = tmp_path / "lecture.mp4"
-    video.write_bytes(FAKE_MP4)
-    sdk.files.upload.return_value = SimpleNamespace(name="files/abc123", state=SimpleNamespace(name="ACTIVE"))
-    sdk.models.generate_content.return_value = SimpleNamespace(text="## Main Topics\n- Polymorphism")
-
-    summary = gemini.summarize_video_file(str(video), "video/mp4")
-
-    assert summary == "## Main Topics\n- Polymorphism"
-    assert sdk.files.upload.call_args.kwargs["file"] == str(video)
-    assert sdk.models.generate_content.call_args.kwargs["model"] == "gemini-3.8-flash"
-    sdk.files.delete.assert_called_once_with(name="files/abc123")
+def test_tc12_hebrew_windows_encoded_transcript(client, groq_mock):
+    text = ("שיעור על תרשימי רצף ומחזור החיים של אובייקטים. " * 8).encode("cp1255")
+    assert upload(client, "lecture.txt", text, "text/plain").status_code == 200
+    assert "תרשימי רצף" in groq_mock.summarize_transcript.call_args.args[0]
 
 
 # ------------------------------------------------------------------- TC-13
-def test_tc13_summarize_valid_lecture_url(client, gemini_mock):
-    """REQ-18 / REQ-19: a valid recording URL yields a structured summary."""
-    url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-    response = client.post("/api/ai/summarize-lecture", data={"url": url})
+def test_tc13_zoom_or_transcript_url_is_parsed_and_summarized(client, groq_mock, recording_mock, upload_dir):
+    recording_mock.fetch.return_value = FetchedRecording("https://ariel-ac-il.zoom.us/rec/share/abc", text=ZOOM_VTT)
+    response = client.post(URL, data={"url": "https://ariel-ac-il.zoom.us/rec/share/abc"})
     assert response.status_code == 200
-    assert response.json()["source"] == "url"
-    assert "## Main Topics" in response.json()["summary"]
-    gemini_mock.summarize_lecture_content.assert_called_once_with(url)
+    assert response.json()["source"] == "url" and response.json()["input_kind"] == "transcript"
+    assert recording_mock.fetch.call_args.args[0] == "https://ariel-ac-il.zoom.us/rec/share/abc"
+    sent = groq_mock.summarize_transcript.call_args.args[0]
+    assert sent.startswith("Dvir Keren Zvi: Good morning everyone")
+    assert os.listdir(upload_dir) == []
+
+
+def test_tc13_media_url_is_downloaded_transcribed_and_deleted(client, groq_mock, recording_mock, upload_dir):
+    def fetch(url: str, work_dir: Path) -> FetchedRecording:
+        media = work_dir / "zoom_recording.mp4"
+        media.write_bytes(FAKE_MP4)
+        return FetchedRecording(url, media_path=media)
+
+    recording_mock.fetch.side_effect = fetch
+    response = client.post(URL, data={"url": "https://ariel-ac-il.zoom.us/rec/share/xyz"})
+    assert response.status_code == 200 and response.json()["input_kind"] == "audio"
+    assert groq_mock.transcribe_audio.call_count == 2
+    assert os.listdir(upload_dir) == []
 
 
 @pytest.mark.parametrize("bad_url", ["not-a-url", "ftp://example.com/lecture.mp4", "https://", "http://localhost"])
-def test_tc13_invalid_url_rejected_without_calling_gemini(client, gemini_mock, bad_url):
-    response = client.post("/api/ai/summarize-lecture", data={"url": bad_url})
+def test_tc13_invalid_url_rejected_before_any_fetch(client, groq_mock, recording_mock, bad_url):
+    response = client.post(URL, data={"url": bad_url})
     assert response.status_code == 400
     assert "Invalid lecture recording URL" in response.json()["detail"]
-    gemini_mock.summarize_lecture_content.assert_not_called()
+    recording_mock.fetch.assert_not_called()
+    groq_mock.summarize_transcript.assert_not_called()
 
 
-def test_tc13_unsupported_txt_file_rejected_with_zero_temp_files(client, gemini_mock, upload_dir):
-    response = client.post("/api/ai/summarize-lecture", files={"video_file": ("notes.txt", b"lecture notes", "text/plain")})
+def test_tc13_inaccessible_zoom_recording_is_reported(client, recording_mock, upload_dir):
+    recording_mock.fetch.side_effect = ContentUnavailableError(
+        "The Zoom recording could not be accessed automatically (it may require a passcode...)."
+    )
+    response = client.post(URL, data={"url": "https://ariel-ac-il.zoom.us/rec/share/locked"})
+    assert response.status_code == 422 and "passcode" in response.json()["detail"]
+    assert os.listdir(upload_dir) == []
+
+
+@pytest.mark.parametrize("filename,mime", [("slides.pdf", "application/pdf"), ("setup.exe", "application/octet-stream")])
+def test_tc13_unsupported_upload_rejected_with_zero_temp_files(client, groq_mock, audio_mock, upload_dir, filename, mime):
+    response = upload(client, filename, b"%PDF-1.7 binary", mime)
     assert response.status_code == 415
     assert "Unsupported file format" in response.json()["detail"]
-    gemini_mock.summarize_video_file.assert_not_called()
+    audio_mock.extract_audio_chunks.assert_not_called()
+    groq_mock.summarize_transcript.assert_not_called()
     assert os.listdir(upload_dir) == []
 
 
-@pytest.mark.parametrize("payload", [{}, {"data": {"url": "https://youtu.be/x"}, "files": {"video_file": ("a.mp4", FAKE_MP4, "video/mp4")}}])
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"data": {"url": "https://example.com/a.vtt"}, "files": {"file": ("a.mp4", FAKE_MP4, "video/mp4")}}],
+    ids=["nothing", "both"],
+)
 def test_tc13_requires_exactly_one_input(client, upload_dir, payload):
-    response = client.post("/api/ai/summarize-lecture", **payload)
+    response = client.post(URL, **payload)
     assert response.status_code == 400
-    assert "either a lecture recording URL or a video file" in response.json()["detail"]
+    assert "either a lecture recording URL or a file" in response.json()["detail"]
     assert os.listdir(upload_dir) == []
 
 
-def test_tc13_gemini_quota_429_on_url_is_handled(real_gemini_client):
-    """REQ-20: a real HTTP 429 from the Gemini SDK becomes a clear, non-crashing 429 response."""
-    test_client, sdk = real_gemini_client
-    sdk.models.generate_content.side_effect = _quota_error()
-    response = test_client.post("/api/ai/summarize-lecture", data={"url": "https://www.youtube.com/watch?v=abc"})
-    assert response.status_code == 429
-    assert "quota" in response.json()["detail"].lower()
+def test_tc13_too_short_transcript(client, groq_mock):
+    response = upload(client, "empty.vtt", b"WEBVTT\n\n00:00.000 --> 00:01.000\nHi.\n", "text/vtt")
+    assert response.status_code == 422 and "too short" in response.json()["detail"]
+    groq_mock.summarize_transcript.assert_not_called()
 
 
-def test_tc13_gemini_quota_429_on_video_leaves_zero_temp_files(real_gemini_client, upload_dir):
-    test_client, sdk = real_gemini_client
-    sdk.files.upload.side_effect = _quota_error()
-    response = test_client.post("/api/ai/summarize-lecture", files={"video_file": ("lecture.mp4", FAKE_MP4, "video/mp4")})
-    assert response.status_code == 429
-    assert "quota" in response.json()["detail"].lower()
-    assert os.listdir(upload_dir) == []
+def test_tc13_groq_quota_429_is_a_clear_error(client, groq_mock):
+    groq_mock.summarize_transcript.side_effect = AIRateLimitError("The AI service rate limit (Groq free tier) has been reached.")
+    response = upload(client, "lecture.txt", LONG_TRANSCRIPT.encode(), "text/plain")
+    assert response.status_code == 429 and "rate limit" in response.json()["detail"]
 
 
-def test_tc13_inaccessible_url_reported_clearly(real_gemini_client):
-    """UC-06 2a: the URL-context tool could not retrieve the page → clear 422 message."""
-    test_client, sdk = real_gemini_client
-    failed = SimpleNamespace(url_retrieval_status="URL_RETRIEVAL_STATUS_ERROR")
-    sdk.models.generate_content.return_value = SimpleNamespace(
-        text="Some hallucinated text",
-        candidates=[SimpleNamespace(url_context_metadata=SimpleNamespace(url_metadata=[failed]))],
+# ------------------------------------- end to end with the real HTTP clients
+@pytest.fixture
+def real_clients_app(upload_dir, clock, audio_mock):
+    """Real GroqClient + RecordingClient + parser; only HTTP is served by MockTransports."""
+    groq_requests: list[httpx.Request] = []
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        groq_requests.append(request)
+        if request.url.path.endswith("/audio/transcriptions"):
+            return httpx.Response(200, json={"text": LONG_TRANSCRIPT})
+        return httpx.Response(200, json={"choices": [{"message": {"content": SAMPLE_SUMMARY}}]})
+
+    share = "https://ariel-ac-il.zoom.us/rec/share/E2E"
+    page = '<script>var d={"transcriptUrl":"https:\\/\\/ariel-ac-il.zoom.us\\/rec\\/play\\/vtt?fid=E2E"};</script>'
+
+    def zoom_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == share:
+            return httpx.Response(200, text=page)
+        if request.url.path == "/rec/play/vtt":
+            return httpx.Response(200, text=ZOOM_VTT, headers={"content-type": "text/vtt"})
+        return httpx.Response(404)
+
+    groq = GroqClient(api_key="gsk_test", transport=httpx.MockTransport(groq_handler))
+    application = create_app(
+        db_path=":memory:", groq_client=groq, github_client=MagicMock(), vision_detector=MagicMock(),
+        audio_extractor=audio_mock, recording_client=RecordingClient(transport=httpx.MockTransport(zoom_handler)),
+        temp_dir=upload_dir, clock=clock, prefetch_vision_model=False,
     )
-    response = test_client.post("/api/ai/summarize-lecture", data={"url": "https://example.com/private-recording"})
-    assert response.status_code == 422
-    assert "inaccessible" in response.json()["detail"]
+    with TestClient(application) as http:
+        yield http, groq_requests, share
+    groq.close()
+    application.state.db.close()
 
 
-def test_tc13_missing_api_key_is_a_clear_error(upload_dir, clock):
-    application = create_app(db_path=":memory:", gemini_client=GeminiClient(api_key=""),
-                             github_client=MagicMock(), temp_dir=upload_dir, clock=clock)
-    with TestClient(application) as test_client:
-        response = test_client.post("/api/ai/summarize-lecture", data={"url": "https://youtu.be/abc"})
+def test_tc13_end_to_end_zoom_share_link_to_summary(real_clients_app, upload_dir):
+    http, groq_requests, share = real_clients_app
+    response = http.post(URL, data={"url": share})
+    assert response.status_code == 200, response.text
+    assert response.json()["summary"] == SAMPLE_SUMMARY
+    assert len(groq_requests) == 1  # one chat completion, no Whisper needed for a transcript track
+    sent = json.loads(groq_requests[0].content)
+    assert sent["model"] == "openai/gpt-oss-120b"
+    assert sent["messages"][1]["content"].startswith("Dvir Keren Zvi: Good morning everyone")
+    assert os.listdir(upload_dir) == []
+
+
+def test_tc13_end_to_end_mp4_upload_uses_whisper_then_gpt_oss(real_clients_app, upload_dir):
+    http, groq_requests, _ = real_clients_app
+    response = http.post(URL, files={"file": ("lecture.mp4", FAKE_MP4, "video/mp4")})
+    assert response.status_code == 200, response.text
+    paths = [r.url.path for r in groq_requests]
+    assert paths == ["/openai/v1/audio/transcriptions"] * 2 + ["/openai/v1/chat/completions"]
+    assert os.listdir(upload_dir) == []
+
+
+def test_tc13_missing_groq_key_is_a_clear_error(upload_dir, clock, audio_mock):
+    application = create_app(
+        db_path=":memory:", groq_client=GroqClient(api_key=""), github_client=MagicMock(), vision_detector=MagicMock(),
+        audio_extractor=audio_mock, recording_client=MagicMock(), temp_dir=upload_dir, clock=clock,
+        prefetch_vision_model=False,
+    )
+    with TestClient(application) as http:
+        response = http.post(URL, files={"file": ("lecture.txt", LONG_TRANSCRIPT.encode(), "text/plain")})
     application.state.db.close()
     assert response.status_code == 503
-    assert "GEMINI_API_KEY" in response.json()["detail"]
+    assert "GROQ_API_KEY" in response.json()["detail"]

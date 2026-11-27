@@ -1,4 +1,15 @@
-from clients.gemini_client import GeminiClient
-from clients.github_client import GitHubClient
+from clients.audio_extractor import AudioExtractor
+from clients.github_client import GitHubClient, RepositorySnapshot
+from clients.groq_client import GroqClient
+from clients.recording_client import FetchedRecording, RecordingClient
+from clients.vision_detector import VisionDetector
 
-__all__ = ["GeminiClient", "GitHubClient"]
+__all__ = [
+    "AudioExtractor",
+    "FetchedRecording",
+    "GitHubClient",
+    "GroqClient",
+    "RecordingClient",
+    "RepositorySnapshot",
+    "VisionDetector",
+]

@@ -68,7 +68,7 @@
 
   1. Following the on-screen prompt, the lecturer captures a photo of the classroom using their smartphone and uploads the image file (JPG/PNG).
 
-  2. The system runs a computer vision algorithm via Gemini Vision API to detect and count the attendees in the photo.
+  2. The system runs a local computer vision model (`YOLOX-s` person detection via OpenCV DNN on the server, without any cloud AI service) to detect and count the attendees in the photo.
 
   3. The system displays a clear numerical comparison between the number of students registered via QR code and the number of students detected in the photo, alongside the list of registered students.
 
@@ -144,19 +144,19 @@
 
 * **Actor:** Lecturer
 
-* **Preconditions:** The lecturer is on the management interface, possesses a valid URL link to a lecture recording or a local lecture video file, and has active internet connectivity.
+* **Preconditions:** The lecturer is on the management interface, possesses a valid URL link to a lecture recording (e.g., a Zoom cloud-recording share link) or a local lecture video, audio, or transcript file (`.vtt`/`.srt`/`.txt`), and has active internet connectivity.
 
 * **Main Success Flow:**
 
-  1. The lecturer pastes a lecture recording URL or selects a local lecture video file and clicks "Summarize Lecture".
+  1. The lecturer pastes a lecture recording URL or selects a local lecture video, audio, or transcript file and clicks "Summarize Lecture".
 
-  2. The system extracts the recording content (storing any uploaded video only temporarily during processing and deleting it immediately afterward) and sends it to the LLM.
+  2. The system obtains the lecture transcript — directly from a transcript file or the recording's transcript track, or by extracting the audio and transcribing it with a speech-to-text model — storing any uploaded or downloaded media only temporarily and deleting it immediately afterward, and sends the transcript to the LLM.
 
   3. The system displays a structured textual summary outlining main lecture topics, key takeaways, and follow-up tasks on the lecturer's screen.
 
 * **Alternative Flows:**
 
-  * *2a. Invalid or Inaccessible URL:* The submitted URL is malformed, private, or contains no readable content; the system halts processing and displays a clear error message to the lecturer.
+  * *2a. Invalid or Inaccessible URL:* The submitted URL is malformed, private (e.g., a passcode-protected Zoom recording), or contains no readable content; the system halts processing and displays a clear error message suggesting that the lecturer upload the recording or its transcript file instead.
 
   * *2b. Unsupported Video Format or AI Quota Exceeded:* The uploaded file is not a valid video/audio format or the external LLM API quota is temporarily exhausted; the system deletes any temporary file, prevents a crash, and displays a clear error message.
 

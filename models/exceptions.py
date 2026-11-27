@@ -84,7 +84,21 @@ class AIRateLimitError(ExternalServiceError):
 
 class AIConfigurationError(ExternalServiceError):
     status_code = 503
-    default_message = "The AI service is not configured. Set GEMINI_API_KEY in the .env file."
+    default_message = "The AI service is not configured. Set GROQ_API_KEY in the .env file."
+
+
+class VisionUnavailableError(ExternalServiceError):
+    """The local YOLOX-s person-detection model could not be downloaded, loaded or run."""
+
+    status_code = 503
+    default_message = "The local person-detection model is unavailable. Please try again shortly."
+
+
+class MediaProcessingError(ExternalServiceError):
+    """Audio could not be extracted from an uploaded recording (e.g. ffmpeg missing)."""
+
+    status_code = 503
+    default_message = "The recording's audio could not be processed on the server."
 
 
 class ContentUnavailableError(AppError):

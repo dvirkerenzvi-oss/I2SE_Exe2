@@ -6,8 +6,8 @@
 * REQ-05  duplicate prevention by email against the session attendance list
           (covers both QR check-ins and manual lecturer entries)
 * REQ-06/07 close and reopen sessions
-* REQ-08/09 Gemini head-count + Pillow bounding-box preview + QR-vs-photo comparison
-          (local OpenCV detector fallback when Gemini is overloaded / over quota)
+* REQ-08/09 local YOLOX-s head-count (injected VisionDetector) + Pillow bounding-box
+          preview + QR-vs-photo comparison — no cloud AI calls
 * REQ-10  manual add / remove
 * REQ-11  two-column (.xlsx) export via openpyxl
 """
@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import base64
 import io
-import logging
-import os
 import secrets
 import sqlite3
 import threading
@@ -29,7 +27,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
-from clients.gemini_client import GeminiClient
+from clients.vision_detector import VisionDetector
 from database.db_manager import DatabaseManager
 from models.entities import (
     SESSION_CLOSED,
@@ -41,11 +39,9 @@ from models.entities import (
 )
 from models.exceptions import (
     ActiveSessionExistsError,
-    AIConfigurationError,
     ConflictError,
     DuplicateCheckInError,
     ExpiredTokenError,
-    ExternalServiceError,
     InvalidInputError,
     NotFoundError,
     SessionClosedError,
@@ -53,125 +49,23 @@ from models.exceptions import (
 )
 from models.schemas import normalize_email
 
-logger = logging.getLogger("classroom_assistant.attendance")
-
 TOKEN_TTL_SECONDS = 60
 SUPPORTED_IMAGE_FORMATS = {"JPEG": "image/jpeg", "PNG": "image/png"}
 MAX_IMAGE_SIDE = 2048  # downscale large phone photos for NFR-02 (< 10 s)
 EXCEL_HEADERS = ("Full Name", "Email")
-DETECTION_GEMINI = "gemini"
-DETECTION_OPENCV = "opencv"
-FALLBACK_NOTE = (
-    "Gemini was temporarily unavailable ({reason}), so this count comes from the local OpenCV "
-    "face/person detector, which is less accurate on dense or occluded classrooms. "
-    "Upload the photo again later for a Gemini count."
-)
-
-
-class LocalPersonDetector:
-    """Lightweight CPU fallback detector (OpenCV Haar cascades + HOG; no PyTorch/YOLO).
-
-    1. Frontal + profile Haar face cascades (faces are the most visible part of
-       seated students); overlapping detections are merged.
-    2. If no face is found, the HOG full-body people detector is tried.
-
-    Boxes are returned in Gemini's format — [ymin, xmin, ymax, xmax] on a 0–1000
-    scale — so the existing Pillow annotation code is reused unchanged.
-    Cascades are loaded from memory because OpenCV cannot open file paths with
-    non-ASCII characters on Windows (e.g. a project folder with Hebrew names).
-    """
-
-    FACE_CASCADES = ("haarcascade_frontalface_default.xml", "haarcascade_profileface.xml")
-
-    def __init__(self) -> None:
-        self._cascades: Optional[list[Any]] = None
-        self._lock = threading.Lock()
-
-    def _load_cascades(self) -> list[Any]:
-        import cv2
-
-        with self._lock:
-            if self._cascades is None:
-                cascades = []
-                for name in self.FACE_CASCADES:
-                    with open(os.path.join(cv2.data.haarcascades, name), encoding="utf-8") as handle:
-                        storage = cv2.FileStorage(handle.read(), cv2.FILE_STORAGE_READ | cv2.FILE_STORAGE_MEMORY)
-                    cascade = cv2.CascadeClassifier()
-                    if not cascade.read(storage.getFirstTopLevelNode()) or cascade.empty():
-                        raise RuntimeError(f"Could not load OpenCV cascade {name}")
-                    cascades.append(cascade)
-                self._cascades = cascades
-            return self._cascades
-
-    def detect(self, image: Image.Image) -> list[list[int]]:
-        import cv2
-        import numpy as np
-
-        rgb = np.asarray(image.convert("RGB"))
-        height, width = rgb.shape[:2]
-        gray = cv2.equalizeHist(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
-        min_side = max(20, round(min(width, height) * 0.02))
-
-        rects: list[tuple[int, int, int, int]] = []
-        frontal, profile = self._load_cascades()
-        rects += [tuple(r) for r in frontal.detectMultiScale(gray, 1.1, 5, minSize=(min_side, min_side))]
-        rects += [tuple(r) for r in profile.detectMultiScale(gray, 1.1, 5, minSize=(min_side, min_side))]
-        flipped = cv2.flip(gray, 1)  # profile cascade only detects one facing direction
-        rects += [(width - x - w, y, w, h) for x, y, w, h in profile.detectMultiScale(flipped, 1.1, 5, minSize=(min_side, min_side))]
-        rects = [self._expand(r, 0.15, width, height) for r in rects]  # face → head box
-
-        if not rects:  # nobody facing the camera: try full-body people detection
-            hog = cv2.HOGDescriptor()
-            hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
-            people, _ = hog.detectMultiScale(gray, winStride=(8, 8), padding=(8, 8), scale=1.05)
-            rects = [tuple(r) for r in people]
-
-        return [
-            [round(y * 1000 / height), round(x * 1000 / width),
-             round((y + h) * 1000 / height), round((x + w) * 1000 / width)]
-            for x, y, w, h in self._merge(rects)
-        ]
-
-    @staticmethod
-    def _expand(rect, ratio: float, width: int, height: int) -> tuple[int, int, int, int]:
-        x, y, w, h = (int(v) for v in rect)
-        dx, dy = int(w * ratio), int(h * ratio)
-        x0, y0 = max(0, x - dx), max(0, y - dy)
-        return x0, y0, min(width, x + w + dx) - x0, min(height, y + h + dy) - y0
-
-    @staticmethod
-    def _merge(rects, iou_threshold: float = 0.3) -> list[tuple[int, int, int, int]]:
-        """Greedy non-maximum suppression (largest first) so one student = one box."""
-        kept: list[tuple[int, int, int, int]] = []
-        for rect in sorted(rects, key=lambda r: r[2] * r[3], reverse=True):
-            x, y, w, h = rect
-            overlaps = False
-            for kx, ky, kw, kh in kept:
-                ix = max(0, min(x + w, kx + kw) - max(x, kx))
-                iy = max(0, min(y + h, ky + kh) - max(y, ky))
-                inter = ix * iy
-                union = w * h + kw * kh - inter
-                center_inside = kx <= x + w / 2 <= kx + kw and ky <= y + h / 2 <= ky + kh
-                if union and (inter / union > iou_threshold or center_inside):
-                    overlaps = True
-                    break
-            if not overlaps:
-                kept.append(rect)
-        return kept
+DETECTION_METHOD = "yolox-s"  # local OpenCV DNN person detector
 
 
 class AttendanceService:
     def __init__(
         self,
         db: DatabaseManager,
-        gemini_client: GeminiClient,
+        vision_detector: VisionDetector,
         clock: Optional[Callable[[], datetime]] = None,
         token_ttl_seconds: int = TOKEN_TTL_SECONDS,
-        local_detector: Optional[LocalPersonDetector] = None,
     ) -> None:
         self.db = db
-        self.gemini_client = gemini_client
-        self.local_detector = local_detector or LocalPersonDetector()
+        self.vision_detector = vision_detector
         self.token_ttl_seconds = token_ttl_seconds
         self.active_token: Optional[str] = None
         self.token_expires_at: Optional[datetime] = None
@@ -376,31 +270,16 @@ class AttendanceService:
 
     # ===================================================== photo verification
     def count_students_in_photo(self, session_id: int, image_bytes: bytes, mime_type: str) -> dict[str, Any]:
-        """Head-count via Gemini, draw bounding boxes with Pillow, compare to QR count (REQ-08, REQ-09).
+        """Local YOLOX-s head-count, Pillow bounding-box preview, QR-vs-photo comparison (REQ-08, REQ-09).
 
-        If Gemini is unavailable (overloaded after retries, quota exhausted, network
-        failure) the local OpenCV detector is used instead, and the response says so
-        (``fallback_used`` / ``note``).  A missing or invalid API key is *not* masked.
+        Runs entirely on the server's CPU through the injected ``VisionDetector``:
+        no cloud API calls and no API quota are consumed.
         """
         self.get_session(session_id)
-        image, normalized_bytes, normalized_mime = self._load_image(image_bytes, mime_type)
+        image = self._load_image(image_bytes, mime_type)
 
-        detection_method, note = DETECTION_GEMINI, None
-        try:
-            photo_count, boxes = self.gemini_client.count_people_in_image(normalized_bytes, normalized_mime)
-        except AIConfigurationError:
-            raise  # misconfiguration must be fixed, not hidden behind a less accurate count
-        except ExternalServiceError as gemini_error:  # includes AIRateLimitError (429) and overload (503)
-            logger.warning("Gemini head-count failed (%s); using local OpenCV fallback", gemini_error.message)
-            try:
-                boxes = self.local_detector.detect(image)
-            except Exception as local_error:  # fallback unavailable → report the original Gemini error
-                logger.exception("Local OpenCV fallback failed", exc_info=local_error)
-                raise gemini_error from local_error
-            photo_count = len(boxes)
-            detection_method = DETECTION_OPENCV
-            note = FALLBACK_NOTE.format(reason=gemini_error.message.rstrip("."))
-
+        boxes = self.vision_detector.detect(image)
+        photo_count = len(boxes)
         annotated = self._draw_bounding_boxes(image, boxes)
 
         self.db.execute_write(
@@ -416,13 +295,11 @@ class AttendanceService:
             "discrepancy": qr_count - photo_count,
             "annotated_image_base64": base64.b64encode(buffer.getvalue()).decode("ascii"),
             "annotated_image_mime": "image/jpeg",
-            "fallback_used": detection_method == DETECTION_OPENCV,
-            "detection_method": detection_method,
-            "note": note,
+            "detection_method": DETECTION_METHOD,
         }
 
     @staticmethod
-    def _load_image(image_bytes: bytes, mime_type: str) -> tuple[Image.Image, bytes, str]:
+    def _load_image(image_bytes: bytes, mime_type: str) -> Image.Image:
         """Validate a JPG/PNG upload, apply EXIF rotation and downscale (UC-03 1a)."""
         if not image_bytes:
             raise UnsupportedMediaError("The uploaded file is empty. Please upload a JPG or PNG photo.")
@@ -439,15 +316,13 @@ class AttendanceService:
         if image_format not in SUPPORTED_IMAGE_FORMATS:
             raise UnsupportedMediaError("Unsupported image format. Please upload a JPG or PNG classroom photo.")
 
-        image = ImageOps.exif_transpose(image).convert("RGB")
+        image = ImageOps.exif_transpose(image).convert("RGB")  # phone photos: honour EXIF rotation
         image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
-        buffer = io.BytesIO()
-        image.save(buffer, format="JPEG", quality=90)
-        return image, buffer.getvalue(), "image/jpeg"
+        return image
 
     @staticmethod
     def _draw_bounding_boxes(image: Image.Image, boxes: list[list[int]]) -> Image.Image:
-        """Draw numbered boxes; Gemini boxes are [ymin, xmin, ymax, xmax] on a 0-1000 scale."""
+        """Draw numbered boxes; boxes are [ymin, xmin, ymax, xmax] on a 0-1000 scale."""
         annotated = image.copy()
         draw = ImageDraw.Draw(annotated)
         width, height = annotated.size

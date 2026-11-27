@@ -269,12 +269,7 @@ function renderPhotoResult(data) {
   $("res-explain").textContent = text;
   $("res-image").src = `data:${data.annotated_image_mime};base64,${data.annotated_image_base64}`;
   $("photo-result").hidden = false;
-  if (data.fallback_used) {
-    // Gemini unavailable: count produced by the local OpenCV detector (less accurate).
-    showBanner($("photo-banner"), "warning", data.note || "Local fallback detector was used.", "Approximate count (offline detector)");
-  } else {
-    hideBanner($("photo-banner"));
-  }
+  hideBanner($("photo-banner"));
 }
 
 /* ---- Manual editing (REQ-10) */
@@ -467,7 +462,8 @@ async function refreshFeedback() {
 
 /* =========================================================== LECTURE SUMMARY */
 
-const SUPPORTED_MEDIA = /\.(mp4|webm|mov|mpeg|mpg|avi|3gp|mp3|wav|m4a|aac|ogg|flac)$/i;
+const SUPPORTED_RECORDINGS = /\.(mp4|m4v|webm|mov|mkv|mpeg|mpg|avi|3gp|mp3|wav|m4a|aac|ogg|oga|opus|flac|vtt|srt|txt)$/i;
+const TRANSCRIPT_FILE = /\.(vtt|srt|txt)$/i;
 
 async function summarizeLecture(event) {
   event.preventDefault();
@@ -476,26 +472,23 @@ async function summarizeLecture(event) {
   const url = $("summary-url").value.trim();
   const file = $("summary-file").files[0];
 
-  if (!url && !file) return showBanner(banner, "error", "Paste a lecture recording URL or choose a video file.");
-  if (url && file) return showBanner(banner, "error", "Please provide either a URL or a video file — not both.");
+  if (!url && !file) return showBanner(banner, "error", "Paste a recording / Zoom link or choose a recording or transcript file.");
+  if (url && file) return showBanner(banner, "error", "Please provide either a URL or a file — not both.");
   if (url && !/^https?:\/\/[^\s.]+\.[^\s]+/i.test(url)) return showBanner(banner, "error", "Please enter a valid http(s):// recording URL.");
-  if (file && !SUPPORTED_MEDIA.test(file.name)) {
-    return showBanner(banner, "error", "Unsupported file format. Please upload an MP4/WebM video (or an audio file).");
+  if (file && !SUPPORTED_RECORDINGS.test(file.name)) {
+    return showBanner(banner, "error", "Unsupported file format. Upload a video (MP4/WebM/MOV), audio (MP3/WAV/M4A) or transcript (.vtt/.srt/.txt).");
   }
 
   const form = new FormData();
   if (url) form.append("url", url);
-  else form.append("video_file", file);
+  else form.append("file", file);
 
   const button = $("btn-summarize");
   setLoading(button, true, file ? "Uploading & summarizing…" : "Summarizing…");
-  showBanner(
-    banner,
-    "info",
-    file
-      ? "Processing the video with Gemini. Long recordings can take a few minutes — the file is deleted as soon as processing ends."
-      : "Reading the recording and generating a structured summary…"
-  );
+  let progress = "Fetching the recording and generating a structured summary…";
+  if (file && TRANSCRIPT_FILE.test(file.name)) progress = "Summarizing the transcript…";
+  else if (file) progress = "Extracting the audio and transcribing it with Whisper. Long recordings can take a few minutes — all temporary files are deleted as soon as processing ends.";
+  showBanner(banner, "info", progress);
   try {
     const data = await api("/api/ai/summarize-lecture", { method: "POST", form });
     hideBanner(banner);

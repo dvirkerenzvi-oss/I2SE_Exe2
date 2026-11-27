@@ -2,17 +2,17 @@
 fastapi>=0.115
 uvicorn[standard]>=0.30
 python-multipart>=0.0.9      # multipart/form-data uploads (photos, lecture videos)
-python-dotenv>=1.0           # loads GEMINI_API_KEY from .env
+python-dotenv>=1.0           # loads GROQ_API_KEY from .env
 
 # --- AI, vision & document processing ---
-google-genai>=1.20           # Gemini API SDK (gemini-3.8-flash)
 Pillow>=10.0                 # bounding-box annotation of classroom photos
 openpyxl>=3.1                # in-memory .xlsx attendance reports
 qrcode>=7.4                  # dynamic QR code image rendering (PNG via Pillow)
-opencv-python-headless>=4.10,<5  # local Haar/HOG head-count fallback when Gemini is unavailable
-                             # (<5: OpenCV 5 removed CascadeClassifier/HOGDescriptor)
+opencv-python-headless>=4.10,<5  # local YOLOX-s person detector via cv2.dnn (photo head-count)
+numpy>=1.26                  # tensor pre/post-processing for the person detector
+imageio-ffmpeg>=0.5          # bundled ffmpeg: extract mono audio from lecture videos for Whisper
 
-# --- External HTTP (GitHub REST API) & async load tests ---
+# --- External HTTP (Groq API, GitHub REST API, Zoom) & async load tests ---
 httpx>=0.27
 
 # --- Testing ---
