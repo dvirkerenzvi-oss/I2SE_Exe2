@@ -1,7 +1,7 @@
 # Technical Tools Evaluation Report (`TOOLS_REPORT.md`)
 
 ## 1. Purpose and Evaluation Methodology
-In accordance with the assignment guidelines (`To Do #3`) and the project constraints defined in `SOW.md` and `SRS.md` (KISS simplicity, zero-cost free-tier tooling, and live in-class demonstration readiness), a comparative evaluation and hands-on verification were conducted across the system's five core architectural layers:
+In accordance with the project constraints defined in `SOW.md` and `SRS.md` (KISS simplicity and live in-class demonstration readiness), a comparative evaluation and hands-on verification were conducted across the system's five core architectural layers:
 1. Computer Vision engine (classroom head-counting with bounding-box localization).
 2. Language & Speech AI engine (lecture transcription and summarization, code assignment review).
 3. Backend, Frontend, and Excel export stack.
